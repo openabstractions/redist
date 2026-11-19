@@ -1076,11 +1076,7 @@ function Assert-RolledBackUpgrade([string]$LogText, [string]$PredecessorTools, [
     # A standard user cannot open the elevated Windows Installer service, so the
     # rollback releases the exclusion, starts nothing and says so. The next
     # sign-in runs the version's sign-in activation; run it here as that sign-in would.
-    $actions = Join-Path (Get-ProfileFolder LocalApplicationData) 'openabstractions\upgrade-v1\installer-actions.txt'
-    if ((Test-Path -LiteralPath $actions -PathType Leaf) -and
-        ([IO.File]::ReadAllText($actions)).Contains('this account cannot verify the installer occurrence. No upgrade exclusion remains')) {
-        Start-PredecessorSupervisor $PredecessorTools $PredecessorVersion
-    }
+    if (Test-UnprovedRollbackStart) { Start-PredecessorSupervisor $PredecessorTools $PredecessorVersion }
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
     do {
         $running = @(Get-RuntimeProcesses $Sid | Where-Object {
@@ -1090,22 +1086,41 @@ function Assert-RolledBackUpgrade([string]$LogText, [string]$PredecessorTools, [
     } while ([DateTime]::UtcNow -lt $deadline)
     throw "Rollback did not start the predecessor's supervisor ($($activation.Images -join ' or ')) again"
 }
-# The candidate as its own same-version predecessor, failing after its new files:
-# Restart Manager restarts the host it shut down, because the host registered
-# for restart and ran for at least 60 seconds, and the rollback activation is
-# idempotent with that restart. A live host with a new PID serves the runtime.
-function Assert-RestartedSameVersionHost([string]$LogText, [string]$Tools, [string]$Sid, [int]$PreviousHostPid, [int]$Seconds = 30) {
+# The rollback's `service start --related` reports in installer-actions.txt
+# that it started nothing because this account cannot verify the installer
+# occurrence; the version's sign-in activation starts OpenAbstractions then.
+function Test-UnprovedRollbackStart {
+    $actions = Join-Path (Get-ProfileFolder LocalApplicationData) 'openabstractions\upgrade-v1\installer-actions.txt'
+    return [bool]((Test-Path -LiteralPath $actions -PathType Leaf) -and
+        ([IO.File]::ReadAllText($actions)).Contains('this account cannot verify the installer occurrence. No upgrade exclusion remains'))
+}
+# The candidate as its own same-version predecessor, failing after its new files.
+# Restart Manager shut the host down at InstallValidate and restarts it, because
+# the host registered for restart and ran for at least 60 seconds. A
+# credential-logon account on a hosted runner has no desktop session, and there
+# the client's restart fails with error 352. The rollback activation then starts
+# nothing when this account cannot verify the installer occurrence, so the
+# fixture runs the version's sign-in activation as the next sign-in would. A
+# live host with a new PID serves the runtime either way.
+function Assert-RestartedSameVersionHost([string]$LogText, [string]$Tools, [string]$Version, [string]$Sid, [int]$PreviousHostPid, [int]$Seconds = 30) {
     $failure = [regex]::Match($LogText, 'Action start [^\r\n]*: ForcedUpgradeFailure\.')
     if (-not $failure.Success) { throw 'The same-version failure never ran its forced failure' }
     if (-not [regex]::IsMatch($LogText, 'RESTART MANAGER: Previously shut down applications have been restarted\.')) {
         throw 'Restart Manager did not report restarting the applications it shut down'
     }
     if ([regex]::IsMatch($LogText, 'Action start [^\r\n]*: RemoveExistingProducts\.')) { throw 'The failed same-version upgrade removed the installed candidate' }
+    $startedBy = 'Restart Manager'
+    if ([regex]::IsMatch($LogText, 'RESTART MANAGER: Failed while restarting applications\.') -and (Test-UnprovedRollbackStart)) {
+        Start-PredecessorSupervisor $Tools $Version
+        $startedBy = 'the sign-in activation, after Restart Manager could not restart it in this session,'
+    }
     $image = Join-Path $Tools 'openabstractionsw.exe'
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
     do {
         $hosts = @(Get-RuntimeProcesses $Sid | Where-Object { [string]$_.ExecutablePath -eq $image })
-        if ($hosts.Count -eq 1 -and [int]$hosts[0].ProcessId -ne $PreviousHostPid) { return [int]$hosts[0].ProcessId }
+        if ($hosts.Count -eq 1 -and [int]$hosts[0].ProcessId -ne $PreviousHostPid) {
+            return [pscustomobject]@{ ProcessId = [int]$hosts[0].ProcessId; StartedBy = $startedBy }
+        }
         if ($Seconds -gt 0) { Start-Sleep -Milliseconds 250 }
     } while ([DateTime]::UtcNow -lt $deadline)
     throw "Expected one live host with a new PID after the failed same-version upgrade; observed $($hosts.Count) host(s)"
@@ -1983,8 +1998,8 @@ function Assert-OrdinaryNativeClosure([string]$RequestPath) {
 }
 # The candidate is installed and its host runs long enough for Restart Manager
 # to restart it (60 seconds); then a same-version copy with its own ProductCode
-# fails after its new files. The candidate stays installed, Restart Manager
-# restarts its host, and the runtime is ready again. Ends with the candidate
+# fails after its new files. The candidate stays installed, its host runs again
+# with a new PID, and the runtime is ready again. Ends with the candidate
 # removed.
 function Invoke-SameVersionFailure([string]$MsiPath, [string]$Tools, [string]$Sid) {
     $failingPackage = Join-Path (Split-Path -Parent $MsiPath) 'failing-same-version.msi'
@@ -2010,11 +2025,12 @@ function Invoke-SameVersionFailure([string]$MsiPath, [string]$Tools, [string]$Si
     catch { $failure = $_.Exception.Message }
     if ($failure -notmatch 'msiexec\.exe exited 1603') { throw "The same-version forced failure did not end with 1603: $failure" }
     $log = [IO.File]::ReadAllText((Join-Path (Get-Location) 'failed-same-version.log'))
-    $newHost = Assert-RestartedSameVersionHost $log $Tools $Sid ([int]$previousHost.ProcessId)
-    Assert-InstalledVersion (Get-PackageProperty $MsiPath ProductVersion) (Get-PackageProperty $MsiPath ProductCode)
+    $version = Get-PackageProperty $MsiPath ProductVersion
+    $newHost = Assert-RestartedSameVersionHost $log $Tools $version $Sid ([int]$previousHost.ProcessId)
+    Assert-InstalledVersion $version (Get-PackageProperty $MsiPath ProductCode)
     Assert-NoUpgradeExclusion
     Assert-RuntimeReady $central same-version-after-status
-    "ok: the failed same-version upgrade kept the candidate installed; Restart Manager restarted its host (pid $($previousHost.ProcessId) -> $newHost)" | Set-Content 'failed-same-version.txt'
+    "ok: the failed same-version upgrade kept the candidate installed; $($newHost.StartedBy) restarted its host (pid $($previousHost.ProcessId) -> $($newHost.ProcessId))" | Set-Content 'failed-same-version.txt'
     Invoke-Bounded msiexec.exe @('/x', "`"$MsiPath`"", '/qn', '/norestart', '/l*v', 'same-version-uninstall.log') $msiSeconds
     $null = Assert-HonestRemoval 'same-version-uninstall.log' $Sid (Split-Path -Parent $Tools) 'same-version-removal-restart-manager.json'
     Assert-RuntimeRemoved $Sid 'same-version-removal-remaining.json' (Split-Path -Parent $Tools)
