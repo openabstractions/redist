@@ -1552,13 +1552,13 @@ def preview_stage(name, data, root, env):
         (authority/'history.json').write_bytes(installer_gateway_history(data['priors'],authority,str(inputs['wix'])))
         actions = out/'actions';actions.mkdir()
         # Preview Setup plans as release Setup does (release/build.py).
-        facts = assembler.setup_actions_inputs(catalog_maintenance=True)
+        facts = assembler.setup_actions_inputs()
         admitted = json.loads(inputs['actions_receipt'].read_bytes())
         if admitted.get('inputs') != facts['inputs']:
             raise ValueError('admitted actions receipt differs from current source/role map')
         (actions/'actions_map.h').write_text(facts['header'],encoding='utf-8',newline='\n')
         roles = [row['id'] for row in facts['inputs']['map']]
-        run(assembler.bundle_actions_compile(roles,actions,str(inputs['cl']),catalog_maintenance=True),native_env)
+        run(assembler.bundle_actions_compile(roles,actions,str(inputs['cl'])),native_env)
         pin = preview_pin(actions/facts['output'])
         (actions/'native-receipt.json').write_text(json.dumps({'schema':1,'inputs':facts['inputs'],
             'native':{'name':facts['output'],'sha256':pin['sha256'],'bytes':pin['bytes']}}),encoding='utf-8')
@@ -1633,8 +1633,7 @@ def preview_stage(name, data, root, env):
             util_ext=inputs['util'],upgrade_binary=core/'payload/tools/openabstractions.exe',
             out=bundle,wix=inputs['wix'],actions_dll=actions/assembler.ACTIONS_NAME,
             actions_receipt=actions/'native-receipt.json',
-            actions_receipt_sha256=preview_pin(actions/'native-receipt.json')['sha256'],
-            catalog_maintenance=True),native_env)
+            actions_receipt_sha256=preview_pin(actions/'native-receipt.json')['sha256']),native_env)
         receipt = json.loads((bundle/'bundle-receipt.json').read_bytes())
         if receipt['bundle'].get('signed') is not False:raise ValueError('private bundle must remain unsigned')
     return 0

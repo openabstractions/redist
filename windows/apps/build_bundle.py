@@ -283,13 +283,15 @@ def sha512(path: Path) -> str:
     return digest.hexdigest()
 
 
-def bundle_actions_inputs(app_ids: list[str], *, catalog_maintenance: bool = False) -> dict:
+def bundle_actions_inputs(app_ids: list[str]) -> dict:
     """Source-only native inputs, fixed before final MSI/container hashes.
 
     The core Setup chain carries no application, so app_ids is empty and the
-    native application map holds no row.
+    native application map holds no row. Every Setup presents Catalog
+    maintenance for the installed core, so every producer builds the same
+    actions DLL.
     """
-    if type(catalog_maintenance) is not bool or app_ids != []:
+    if app_ids != []:
         raise ValueError("bundle actions map no application; the core Setup chain carries none")
     core = HERE.parent / 'abstraction.wxs'
     if core.is_symlink() or core.is_junction() or not core.is_file() or core.stat().st_nlink != 1:
@@ -309,8 +311,7 @@ def bundle_actions_inputs(app_ids: list[str], *, catalog_maintenance: bool = Fal
     header += "static const OA_BUNDLE_APP OA_BUNDLE_APPS[] = {\n"
     header += '    {NULL, {NULL, NULL, NULL, NULL}, FALSE},\n'
     header += "};\nstatic const SIZE_T OA_BUNDLE_APP_COUNT = 0;\n"
-    header += "static const BOOL OA_BUNDLE_CATALOG_MAINTENANCE = " + (
-        "TRUE" if catalog_maintenance else "FALSE") + ";\n"
+    header += "static const BOOL OA_BUNDLE_CATALOG_MAINTENANCE = TRUE;\n"
     header += f'static const WCHAR OA_PICTURE_UPGRADE_NOTICE[] = L"{PICTURE_UPGRADE_NOTICE}";\n'
     header += f'static const WCHAR OA_PICTURE_UPGRADE_VARIABLE[] = L"{PICTURE_UPGRADE_VARIABLE}";\n'
     header += 'static const OA_BUNDLE_CORE_FEATURE OA_BUNDLE_CORE_FEATURES[] = {\n'
@@ -325,15 +326,15 @@ def bundle_actions_inputs(app_ids: list[str], *, catalog_maintenance: bool = Fal
         digest, size = sha256_and_size(path)
         sources[name] = {"sha256": digest, "bytes": size}
     digest, size = sha256_and_size(core)
-    inputs = {"sources": sources, "map": [], "catalog_maintenance": catalog_maintenance,
+    inputs = {"sources": sources, "map": [], "catalog_maintenance": True,
               "core_features": {'sha256': digest, 'bytes': size, 'features': features},
               "map_header_sha256": hashlib.sha256(header.encode()).hexdigest()}
     return {"schema": 1, "inputs": inputs, "header": header, "output": ACTIONS_NAME}
 
 
-def bundle_actions_compile(app_ids: list[str], out: Path, cl: str = "cl", *, catalog_maintenance: bool = False) -> list[str]:
+def bundle_actions_compile(app_ids: list[str], out: Path, cl: str = "cl") -> list[str]:
     """The existing native producer writes inputs.header to out/actions_map.h."""
-    bundle_actions_inputs(app_ids, catalog_maintenance=catalog_maintenance)
+    bundle_actions_inputs(app_ids)
     return [cl, "/nologo", "/LD", "/O2", "/W4", "/WX", "/DUNICODE", "/D_UNICODE",
             "/I" + str(out), "/I" + str(ACTIONS_ROOT / 'wix5'),
             "/Fo" + str(out / 'actions.obj'), str(ACTIONS_ROOT / 'actions.cpp'),
@@ -341,8 +342,7 @@ def bundle_actions_compile(app_ids: list[str], out: Path, cl: str = "cl", *, cat
             "/IMPLIB:" + str(out / 'oa_bundle_actions.lib')]
 
 
-def check_bundle_actions(chain: dict, dll: Path, receipt_path: Path, receipt_sha256: str, *,
-                         catalog_maintenance: bool = False) -> dict:
+def check_bundle_actions(chain: dict, dll: Path, receipt_path: Path, receipt_sha256: str) -> dict:
     """Compare native/map bytes from independently admitted signed-native intake.
 
     This is integrity/source consistency; the existing signing owner verifies
@@ -358,7 +358,7 @@ def check_bundle_actions(chain: dict, dll: Path, receipt_path: Path, receipt_sha
     if len(raw) > 1 << 20 or hashlib.sha256(raw).hexdigest() != receipt_sha256:
         raise ValueError("bundle action receipt differs from admitted bytes")
     receipt = json.loads(raw)
-    expected = bundle_actions_inputs([], catalog_maintenance=catalog_maintenance)
+    expected = bundle_actions_inputs([])
     if (not isinstance(receipt, dict) or set(receipt) != {'schema', 'inputs', 'native'}
             or receipt['schema'] != 1 or receipt['inputs'] != expected['inputs']
             or not isinstance(receipt['native'], dict) or set(receipt['native']) != {'name', 'sha256', 'bytes'}
@@ -427,21 +427,19 @@ def burn_chain(distribution: dict) -> dict:
     return dict(distribution, apps=[])
 
 
-def setup_actions_inputs(*, catalog_maintenance: bool = False) -> dict:
+def setup_actions_inputs() -> dict:
     """Native Setup roles for the core-only chain."""
-    return bundle_actions_inputs([], catalog_maintenance=catalog_maintenance)
+    return bundle_actions_inputs([])
 
 
 def setup_command(*, python, chain, bal_ext, util_ext, upgrade_binary, out, actions_dll,
-                  actions_receipt, actions_receipt_sha256, wix='wix', catalog_maintenance=False):
+                  actions_receipt, actions_receipt_sha256, wix='wix'):
     """The preview and release callers invoke this single Setup assembler."""
     command = [str(python), '-B', str(HERE / 'build_bundle.py'), '--chain', str(chain),
                '--bal-ext', str(bal_ext), '--util-ext', str(util_ext),
                '--upgrade-binary', str(upgrade_binary), '--out', str(out), '--wix', str(wix),
                '--actions-dll', str(actions_dll), '--actions-receipt', str(actions_receipt),
                '--actions-receipt-sha256', str(actions_receipt_sha256)]
-    if catalog_maintenance:
-        command.append('--catalog-maintenance')
     return command
 
 
@@ -563,7 +561,7 @@ def localization(standard: str) -> str:
     return '<?xml version="1.0" encoding="utf-8"?>\n' + notices + ET.tostring(root, encoding="unicode") + "\n"
 
 
-def theme(standard: str, *, catalog_maintenance: bool = False) -> str:
+def theme(standard: str) -> str:
     """Brand the standard Setup pages; applications are added in the Panel."""
     ET.register_namespace("", THM)
     root = ET.fromstring(standard, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
@@ -596,14 +594,13 @@ def theme(standard: str, *, catalog_maintenance: bool = False) -> str:
     eula[0].set('Y', '151')
     eula[0].set('Height', '34')
     install[0][0:0] = [heading, body]
-    if catalog_maintenance:
-        notice = ET.Element(f"{{{THM}}}Label", {"Name": "PictureUpgradeNotice", "X": "11", "Y": "190",
-                                                "Width": "-11", "Height": "46", "FontId": "3",
-                                                "DisablePrefix": "yes",
-                                                "VisibleCondition": f"{PICTURE_UPGRADE_VARIABLE} = 1"})
-        notice.text = PICTURE_UPGRADE_NOTICE
-        notice.tail = eula[0].tail
-        install[0].insert(list(install[0]).index(eula[0]) + 1, notice)
+    notice = ET.Element(f"{{{THM}}}Label", {"Name": "PictureUpgradeNotice", "X": "11", "Y": "190",
+                                            "Width": "-11", "Height": "46", "FontId": "3",
+                                            "DisablePrefix": "yes",
+                                            "VisibleCondition": f"{PICTURE_UPGRADE_VARIABLE} = 1"})
+    notice.text = PICTURE_UPGRADE_NOTICE
+    notice.tail = eula[0].tail
+    install[0].insert(list(install[0]).index(eula[0]) + 1, notice)
     # The progress label is empty (STRINGS); the package text takes its place at the margin.
     pages = [p for p in root.iter(f"{{{THM}}}Page") if p.get('Name') == 'Progress']
     progress = [c for p in pages for c in p if c.get('Name') == 'OverallProgressPackageText']
@@ -627,39 +624,36 @@ def theme(standard: str, *, catalog_maintenance: bool = False) -> str:
     caption.text = REMOVE_CAPTION
     caption.tail = repairs[0].tail
     maintenance[0].insert(at, caption)
-    if catalog_maintenance:
-        # Burn may recognize the machine MSI without retaining bundle
-        # registration. Show the machine MSI's maintenance actions on the page
-        # WixStdBA selected in that case. Only the extension can hide the
-        # stock license/Install controls. Other controls use theme conditions.
-        install_page = install[0]
-        options_button = install_page.find(f"{{{THM}}}Button[@Name='OptionsButton']")
-        if options_button is None:
-            raise ValueError('the standard Install page lacks its Options control')
-        fresh = f"{CORE_INSTALLED_VARIABLE} = 0"
-        installed = f"{CORE_INSTALLED_VARIABLE} = 1"
-        for control in (heading, body, notice, options_button):
-            condition = control.get('VisibleCondition')
-            control.set('VisibleCondition', f"({condition}) AND {fresh}" if condition else fresh)
-        maintenance_heading = ET.SubElement(install_page, f"{{{THM}}}Label", heading.attrib)
-        maintenance_heading.text = "#(loc.ModifyHeader)"
-        maintenance_heading.set('VisibleCondition', installed)
-        settings_caption = ET.SubElement(install_page, f"{{{THM}}}Label", caption.attrib)
-        settings_caption.text = REMOVE_CAPTION
-        settings_caption.set('VisibleCondition', installed)
-        repair = ET.SubElement(install_page, f"{{{THM}}}Button", {
-            "Name": REPAIR_INSTALLED_BUTTON, **{key: repairs[0].get(key) for key in ('X', 'Y', 'Width', 'Height')},
-            "TabStop": "yes", "FontId": "0", "VisibleCondition": installed,
-        })
-        repair.text = "#(loc.ModifyRepairButton)"
+    # Burn may recognize the machine MSI without retaining bundle
+    # registration. Show the machine MSI's maintenance actions on the page
+    # WixStdBA selected in that case. Only the extension can hide the
+    # stock license/Install controls. Other controls use theme conditions.
+    install_page = install[0]
+    options_button = install_page.find(f"{{{THM}}}Button[@Name='OptionsButton']")
+    if options_button is None:
+        raise ValueError('the standard Install page lacks its Options control')
+    fresh = f"{CORE_INSTALLED_VARIABLE} = 0"
+    installed = f"{CORE_INSTALLED_VARIABLE} = 1"
+    for control in (heading, body, notice, options_button):
+        condition = control.get('VisibleCondition')
+        control.set('VisibleCondition', f"({condition}) AND {fresh}" if condition else fresh)
+    maintenance_heading = ET.SubElement(install_page, f"{{{THM}}}Label", heading.attrib)
+    maintenance_heading.text = "#(loc.ModifyHeader)"
+    maintenance_heading.set('VisibleCondition', installed)
+    settings_caption = ET.SubElement(install_page, f"{{{THM}}}Label", caption.attrib)
+    settings_caption.text = REMOVE_CAPTION
+    settings_caption.set('VisibleCondition', installed)
+    repair = ET.SubElement(install_page, f"{{{THM}}}Button", {
+        "Name": REPAIR_INSTALLED_BUTTON, **{key: repairs[0].get(key) for key in ('X', 'Y', 'Width', 'Height')},
+        "TabStop": "yes", "FontId": "0", "VisibleCondition": installed,
+    })
+    repair.text = "#(loc.ModifyRepairButton)"
     # The success page (owner, 2026-10-31): Finish, plus a ticked "Open
     # OpenAbstractions" box after an install, change or repair. Finish closes
     # Setup; with the box ticked the bundle actions extension, which owns both
     # controls, first starts the Panel's Finish mode in the person's own
     # session: the setup question when there is setup to do, otherwise the
-    # Panel. Catalog maintenance requires the custom Finish. Other bundles
-    # keep the standard Finish control and load the extension for its
-    # chain-token minter.
+    # Panel.
     success = [p for p in root.iter(f"{{{THM}}}Page") if p.get("Name") == "Success"]
     if len(success) != 1:
         raise ValueError("the standard theme has no single Success page")
@@ -675,21 +669,17 @@ def theme(standard: str, *, catalog_maintenance: bool = False) -> str:
     caption.text = SUCCESS_CAPTION
     caption.tail = tail
     page.insert(list(page).index(close[0]), caption)
-    if not catalog_maintenance:
-        text = close[0].find(f"{{{THM}}}Text")
-        (text if text is not None else close[0]).text = FINISH
-    else:
-        at = list(page).index(close[0])
-        page.remove(close[0])
-        box = ET.Element(f"{{{THM}}}Checkbox", {"Name": OPEN_CHECKBOX, "X": "11", "Y": "147", "Width": "-11", "Height": "17",
-                                                "TabStop": "yes", "FontId": "3",
-                                                "VisibleCondition": OPEN_CONDITION})
-        box.text = OPEN_TEXT
-        finish = ET.Element(f"{{{THM}}}Button", {"Name": FINISH_BUTTON, "X": "-11", "Y": "-11", "Width": "75", "Height": "23",
-                                                "TabStop": "yes", "FontId": "0"})
-        finish.text = FINISH
-        box.tail = finish.tail = tail
-        page[at:at] = [box, finish]
+    at = list(page).index(close[0])
+    page.remove(close[0])
+    box = ET.Element(f"{{{THM}}}Checkbox", {"Name": OPEN_CHECKBOX, "X": "11", "Y": "147", "Width": "-11", "Height": "17",
+                                            "TabStop": "yes", "FontId": "3",
+                                            "VisibleCondition": OPEN_CONDITION})
+    box.text = OPEN_TEXT
+    finish = ET.Element(f"{{{THM}}}Button", {"Name": FINISH_BUTTON, "X": "-11", "Y": "-11", "Width": "75", "Height": "23",
+                                            "TabStop": "yes", "FontId": "0"})
+    finish.text = FINISH
+    box.tail = finish.tail = tail
+    page[at:at] = [box, finish]
     # The parser keeps no comment outside the root element; the standard
     # theme's copyright and license notice is carried over as written.
     notices = "".join(m.group(0) + "\n" for m in re.finditer(r"<!--.*?-->", standard[:standard.find("<Theme")], re.S))
@@ -925,8 +915,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--actions-dll", type=Path, help="Final OA-signed BAFunctions DLL from admitted native intake")
     parser.add_argument("--actions-receipt", type=Path, help="Existing native producer's source/map/final-DLL facts")
     parser.add_argument("--actions-receipt-sha256", help="Independent admitted native receipt pin")
-    parser.add_argument("--catalog-maintenance", action="store_true",
-                        help="The verified distribution includes a Catalog desktop integration update")
     args = parser.parse_args(argv)
     if args.installed_scope:
         try:
@@ -955,7 +943,7 @@ def main(argv: list[str] | None = None) -> int:
         action_args = (args.actions_dll, args.actions_receipt, args.actions_receipt_sha256)
         if not all(action_args):
             raise ValueError('every bundle requires the admitted signed bundle actions DLL and receipt')
-        actions = check_bundle_actions(chain, *action_args, catalog_maintenance=args.catalog_maintenance)
+        actions = check_bundle_actions(chain, *action_args)
         if args.util_ext is None or args.upgrade_binary is None:
             raise ValueError('every bundle requires --util-ext and --upgrade-binary')
         util = PACKAGES['WixToolset.Util.wixext']
@@ -977,8 +965,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError('upgrade supervisor changed while copying into flat bundle')
         chain['upgrade']['file'] = str(carried_upgrade)
         icon, logo = brand_sources()
-        (out / "bundle.thm").write_text(theme(standard_theme(args.bal_ext),
-                                             catalog_maintenance=args.catalog_maintenance),
+        (out / "bundle.thm").write_text(theme(standard_theme(args.bal_ext)),
                                         encoding="utf-8", newline="\n")
         (out / "bundle.wxl").write_text(localization(standard_theme(args.bal_ext, STANDARD_LOCALIZATION)),
                                         encoding="utf-8", newline="\n")
@@ -1011,7 +998,7 @@ def main(argv: list[str] | None = None) -> int:
         built = check_manifest(manifest, chain)
         for problem in brand:
             raise ValueError(problem)
-        if actions and check_bundle_actions(chain, *action_args, catalog_maintenance=args.catalog_maintenance) != actions:
+        if actions and check_bundle_actions(chain, *action_args) != actions:
             raise ValueError('bundle actions changed during bundle build')
     except (OSError, ValueError, KeyError, TypeError, ET.ParseError) as error:
         print("FAIL ", error)
