@@ -202,6 +202,17 @@ INPUT_PINS = {
 }
 
 
+def ships_release_inputs(names) -> bool:
+    """The runtime inputs ship when a candidate carries all of them, and only then.
+
+    The candidate carries them when tools.tsv selects pytorchd; a partial set
+    is refused."""
+    present = set(INPUT_PINS) & set(names)
+    if present and present != set(INPUT_PINS):
+        raise ValueError('PyTorch runtime inputs are partly present: ' + ', '.join(sorted(present)))
+    return bool(present)
+
+
 def release_assets(version: str) -> dict:
     """Each release from v0.8.0 attaches the retained runtime inputs at its own URLs."""
     match = re.fullmatch(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', version)

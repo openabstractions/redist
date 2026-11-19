@@ -44,7 +44,8 @@ def copy_pytorch_assets(directory, destination):
         target = pathlib.Path(__file__).resolve().parents[3] / 'installer/pytorch_engine.py'
     owner = types.ModuleType('oa_release_pytorch_asset'); owner.__file__ = str(target.resolve())
     exec(compile(target.read_bytes(), str(target), 'exec'), owner.__dict__)
-    owner.copy_release_inputs(pathlib.Path(directory), pathlib.Path(destination))
+    if owner.ships_release_inputs(path.name for path in pathlib.Path(directory).iterdir()):
+        owner.copy_release_inputs(pathlib.Path(directory), pathlib.Path(destination))
 
 
 def producer_facts(candidate, directory):

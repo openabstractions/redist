@@ -371,6 +371,12 @@ def fetch_file(source: Path, expected: dict, verify, label: str) -> None:
         partial.unlink(missing_ok=True)
 
 
+def source_input_tag() -> str:
+    """The owned unpublished redist draft that carries OA's build ZIP to the
+    release build; fetch checks its bytes against the same-source pin."""
+    return "oa-llamacpp-build-" + RELEASE
+
+
 def fetch(source: Path, identity: dict) -> None:
     """Check a present build ZIP. OA's build has no download URL: the release
     build makes it with adopters/llamacpp/build_native.py."""

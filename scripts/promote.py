@@ -121,8 +121,11 @@ def runtime_release_asset(archive, version):
     return name
 
 
-def verify_runtime_url(version, *, open_url=None):
-    """Read the frozen anonymous public URL before publication is complete."""
+def verify_runtime_url(version, *, open_url=None, names=None):
+    """Read the frozen anonymous public URL before publication is complete.
+
+    names are the release's asset names; the PyTorch inputs are read back when
+    the release carries them, and always when names is None."""
     selected = runtime_release_policy(version)
     if selected is None:
         return
@@ -131,7 +134,8 @@ def verify_runtime_url(version, *, open_url=None):
         raw = response.read(pin['size_bytes'] + 1)
     if (len(raw), hashlib.sha256(raw).hexdigest()) != (pin['size_bytes'], pin['sha256']):
         raise ValueError('published runtime URL differs from the frozen source size/hash')
-    verify_pytorch_urls(version, open_url=open_url)
+    if names is None or pytorch_inputs_module().ships_release_inputs(names):
+        verify_pytorch_urls(version, open_url=open_url)
 
 
 def pytorch_release_assets(archive, version):
@@ -784,7 +788,8 @@ def unpack_verified(blob, digest, destination, run, version, *, producer_attempt
             packages.add(f'abstraction-{number}-macos-universal.pkg')
         if tuple(map(int, number.split('-')[0].split('.'))) >= (0, 8, 0):
             packages.add(runtime_release_asset(archive, version))
-            packages.update(pytorch_release_assets(archive, version))
+            if pytorch_inputs_module().ships_release_inputs(names):
+                packages.update(pytorch_release_assets(archive, version))
         if set(names) != packages | {'candidate.json', 'NOTES.md', 'SHA256SUMS'}:
             raise ValueError('artifact file set differs from declared packages')
         for name in packages | {'SHA256SUMS'}:

@@ -46,7 +46,7 @@ def panel_native_source_roster(sdk_roster, provenance):
     Panel launcher checks these rows against the same selected Go provenance.
     """
     required = {'https://github.com/openabstractions/abstraction-' + name
-                for name in ('identity', 'facade', 'download', 'router', 'rights')}
+                for name in ('identity', 'facade', 'download', 'router', 'rights', 'job')}
     if provenance.get('kind') == 'prepared-module-provenance':
         records = [(row.get('repository'), row.get('commit'))
                    for row in provenance.get('graph', {}).get('modules', [])]

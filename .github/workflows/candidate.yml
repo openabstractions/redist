@@ -280,6 +280,13 @@ jobs:
           runtime_tag=$(python3 -c 'import sys; sys.path.insert(0,"windows"); import modelhost_engine as owner; from pathlib import Path; print(owner.runtime_input_tag(owner.runtime_asset(Path("windows/vc-runtime.json"))))')
           gh release download "$runtime_tag" --repo openabstractions/redist --pattern "$runtime_asset" --dir vc-runtime-input
           python3 -c 'import sys; sys.path.insert(0,"windows"); import modelhost_engine as owner; from pathlib import Path; asset=owner.runtime_asset(Path("windows/vc-runtime.json")); owner.runtime_asset_bytes(Path("vc-runtime-input")/asset["archive"]["name"],asset)'
+      - name: receive OA's llama.cpp build ZIP from its owned unpublished input
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          build_asset=$(python3 -c 'import sys; sys.path.insert(0,"windows"); import modelhost_engine as owner; print(owner.SOURCE_NAME)')
+          build_tag=$(python3 -c 'import sys; sys.path.insert(0,"windows"); import modelhost_engine as owner; print(owner.source_input_tag())')
+          gh release download "$build_tag" --repo openabstractions/redist --pattern "$build_asset" --dir vc-runtime-input
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         id: runtime-input
         with:
@@ -476,7 +483,7 @@ jobs:
           RUNTIME_ARTIFACT_ATTEMPT: ${{ needs.installer-prior-input.outputs.runtime-artifact-attempt }}
         run: |
           if [ -f a/amd64/modelhostd.exe ]; then
-            mkdir -p engine-input publisher-input
+            mkdir -p engine-input
             python3 windows/windows_signing.py consume --artifact-id "$RUNTIME_ARTIFACT_ID" --digest "$RUNTIME_ARTIFACT_DIGEST" \
               --name "vc-runtime-input-$RUNTIME_ARTIFACT_ATTEMPT" --source "$CANDIDATE_SHA" \
               --run-id "$GITHUB_RUN_ID" --attempt "$RUNTIME_ARTIFACT_ATTEMPT" --out runtime-input --receipt runtime-input/artifact-intake.json
@@ -491,10 +498,10 @@ jobs:
               --runtime "$runtime"
             python3 windows/modelhost_engine.py fetch \
               --pin engine-input/pin.json \
-              --source publisher-input/llama-b10825-bin-win-vulkan-x64.zip
+              --source runtime-input/llama-b10825-oa.1-build-win-vulkan-x64.zip
             python3 windows/modelhost_engine.py derive \
               --pin engine-input/pin.json \
-              --source publisher-input/llama-b10825-bin-win-vulkan-x64.zip \
+              --source runtime-input/llama-b10825-oa.1-build-win-vulkan-x64.zip \
               --bundle engine-input/llama-b10825-oa-win-vulkan-x64.zip \
               --receipt engine-input/llama-b10825-oa-win-vulkan-x64.receipt.json \
               --runtime "$runtime"
@@ -2369,12 +2376,15 @@ jobs:
           "$share/uninstall.sh"
           left=0
           [ -e "$HOME/.local/bin/openabstractions" ] && { printf 'FAIL  openabstractions survived uninstall\n'; left=1; }
-          [ -e "$share" ] && { printf 'FAIL  the share directory survived uninstall\n'; ls -la "$share"; left=1; }
+          # Uninstall keeps the person's runtime state (runtime-v1) and says so; nothing else may stay.
+          if [ -e "$share" ] && [ "$(ls -A "$share")" != runtime-v1 ]; then
+            printf 'FAIL  the share directory kept more than the retained runtime state\n'; ls -la "$share"; left=1
+          fi
           [ -e "$HOME/.local/bin/Abstraction Panel" ] && { printf 'FAIL  the Panel program survived uninstall\n'; left=1; }
           [ -e "$HOME/.local/share/applications/com.openabstractions.Panel.desktop" ] && { printf 'FAIL  the Panel launcher survived uninstall\n'; left=1; }
           [ -e "$HOME/.config/systemd/user/abstraction-runtime.service" ] && { printf 'FAIL  the runtime unit survived uninstall\n'; left=1; }
           [ "$left" = 0 ] || exit 1
-          printf 'ok    uninstall reversed it: no program, no unit, no share directory\n'
+          printf 'ok    uninstall reversed it: no program, no unit, only the retained runtime state\n'
 
   # Both paths assemble the same payload. The signed path seals Panel.app
   # after assembly and then signs and notarises the installer. Gatekeeper
@@ -2712,7 +2722,7 @@ jobs:
           while IFS= read -r -d '' package && IFS= read -r -d '' repository &&
                 IFS= read -r -d '' commit && IFS= read -r -d '' directory; do
             case "$repository" in
-              openabstractions/abstraction-identity|openabstractions/abstraction-facade|openabstractions/abstraction-download|openabstractions/abstraction-router|openabstractions/abstraction-rights) ;;
+              openabstractions/abstraction-identity|openabstractions/abstraction-facade|openabstractions/abstraction-download|openabstractions/abstraction-router|openabstractions/abstraction-rights|openabstractions/abstraction-job) ;;
               *) continue ;;
             esac
             [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || exit 1
@@ -3692,6 +3702,7 @@ jobs:
           python3 -c 'import shutil,sys; sys.path.insert(0,"windows"); import modelhost_engine as owner; from pathlib import Path; asset=owner.runtime_asset(Path("windows/vc-runtime.json")); archive=asset["archive"]; source=Path("runtime-release-input")/archive["name"]; owner.runtime_asset_bytes(source,asset); target=Path("dist")/archive["name"]; shutil.copyfile(source,target); owner.runtime_asset_bytes(target,asset); Path("dist/SHA256SUMS.runtime").write_text(archive["sha256"]+"  "+archive["name"]+"\n",encoding="utf-8")'
 
       - name: retain the exact PyTorch runtime pair as final release assets
+        if: needs.pytorch-input.outputs.artifact-id != ''
         env:
           GH_TOKEN: ${{ github.token }}
           CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
