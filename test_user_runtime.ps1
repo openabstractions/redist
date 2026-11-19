@@ -763,13 +763,24 @@ function Initialize-PredecessorStore([string]$Tools, [string]$Version) {
     # status before start would correctly report that no runtime is listening.
     if ($initializer) { Invoke-Bounded (Join-Path $Tools $initializer) @('status') }
 }
-function Start-PredecessorSupervisor([string]$Tools, [string]$Version) {
+# A sign-in activation has no reader waiting on it, so its readiness bound is
+# this fixture's, passed as `start --timeout`. The CLI's 20 s default is for an
+# interactive caller: a hosted runner takes 10-15 s for the predecessor's first
+# start at install, and hosted run 48650001075 exceeded 20 s after a rollback.
+# The start's record and, when it fails, the account's host log stay in the
+# fixture folder the diagnostics collect, outside the tools folder that
+# cleanup removes.
+function Start-PredecessorSupervisor([string]$Tools, [string]$Version, [int]$Seconds = 90) {
     $expected = Get-PredecessorActivation $Version
     if (-not $expected.Shortcut) {
         # The installed windowless image's own `start`, as the version's login
         # reconciliation and SDK activation run it.
+        $evidence = (Get-Location).Path
+        $observation = Join-Path $evidence ('signin-start-' + [Guid]::NewGuid().ToString('N') + '.json')
         Push-Location $Tools
-        try { Invoke-Bounded (Join-Path $Tools $expected.Images[-1]) @($expected.Start) 30 } finally { Pop-Location }
+        try { Invoke-Bounded (Join-Path $Tools $expected.Images[-1]) @($expected.Start, '--timeout', "${Seconds}s") ($Seconds + 15) -ObservationPath $observation }
+        catch { Save-HostLog $evidence; throw }
+        finally { Pop-Location }
         return
     }
     $shell = New-Object -ComObject WScript.Shell
@@ -783,6 +794,15 @@ function Start-PredecessorSupervisor([string]$Tools, [string]$Version) {
         Push-Location $Tools
         try { Invoke-Bounded $shortcut.TargetPath @($expected.Start) 30 } finally { Pop-Location }
     } finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell) }
+}
+# The account's host log beside the fixture's other evidence; a missing log
+# is recorded, and a copy failure never replaces the failure being diagnosed.
+function Save-HostLog([string]$Evidence) {
+    $hostLog = Join-Path (Get-ProfileFolder LocalApplicationData) 'openabstractions\host\host.log'
+    try {
+        if (Test-Path -LiteralPath $hostLog -PathType Leaf) { Copy-Item -LiteralPath $hostLog -Destination (Join-Path $Evidence 'signin-host.log') -Force }
+        else { 'host log absent' | Set-Content (Join-Path $Evidence 'signin-host.log') }
+    } catch { Write-Warning ('Host log not collected: ' + (Protect-DiagnosticText $_.Exception.Message)) }
 }
 function Get-RunningFixtureProcesses([string]$Tools, [string]$Sid, [string[]]$Supervisor = @('jobd','jobdw','openabstractionsw')) {
     $retained = @()
