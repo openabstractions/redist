@@ -3195,9 +3195,14 @@ def phase_main(argv):
         descriptor = json.loads(args.prior_descriptor.read_bytes())
         archives = [args.root / str(index) / installer_prior_archive_pin(row)['name']
                     for index, row in enumerate(descriptor['priors'])]
-        # The receipt path comes last so a reader keeps any spaces in it.
-        for receipt, digest, product in extract_installer_priors(descriptor, archives, args.out):
-            print(digest, product, receipt)
+        # The receipt path comes last so a reader keeps any spaces in it. The package
+        # step reads these lines with bash `read` on a Windows runner, where text-mode
+        # stdout ends lines with CRLF and the CR would stay in the receipt path.
+        lines = ''.join(f'{digest} {product} {receipt}\n'
+                        for receipt, digest, product in extract_installer_priors(descriptor, archives, args.out))
+        sys.stdout.flush()
+        sys.stdout.buffer.write(lines.encode('utf-8'))
+        sys.stdout.buffer.flush()
         return
     if args.operation == 'intake-installer-priors':
         if args.prior_descriptor is None or args.out is None:
