@@ -854,21 +854,32 @@ function Assert-UpgradeExclusionLog([string]$Text, [string]$Action = 'BeginUserU
     if (-not $beginTarget.Success) {
         throw "$Action target was not a resolved install folder and related product list: $($op.Groups[2].Value)"
     }
-    $end = [regex]::Match($script.Substring($op.Index + $op.Length), "Executing op: CustomActionSchedule\(Action=$release,ActionType=(\d+),Source=[^,\r\n]*,Target=([^\r\n]*),\)")
+    # Windows Installer cuts a long logged record at a fixed length and drops
+    # its closing ",)"; hosted run 48131862012 cut this one at 1,099
+    # characters. An unclosed record shorter than 1,000 is damage.
+    $end = [regex]::Match($script.Substring($op.Index + $op.Length), "(?m)Executing op: CustomActionSchedule\(Action=$release,ActionType=(\d+),Source=[^,\r\n]*,Target=([^\r\n]*?)(,\))?(?=\r?`$)")
     if (-not $end.Success) { throw "$release was not registered for commit after $Action" }
+    $closed = $end.Groups[3].Success
     $kind = [int64]$end.Groups[1].Value
     $commitTarget = "service end-upgrade --$scope"
     if ($beginTarget.Groups['incoming'].Success) { $commitTarget += " --incoming `"$($beginTarget.Groups['incoming'].Value)`"" }
     $endTarget = $end.Groups[2].Value
-    $matched = $endTarget -ceq $commitTarget
+    $matched = $closed -and $endTarget -ceq $commitTarget
     $prefix = "$commitTarget --folder `"$($beginTarget.Groups['folder'].Value)`" --programs `""
-    if (-not $matched -and $beginTarget.Groups['incoming'].Success -and
-        $endTarget.Length -gt $prefix.Length -and $endTarget.StartsWith($prefix, [StringComparison]::Ordinal) -and $endTarget.EndsWith('"')) {
-        $roster = $endTarget.Substring($prefix.Length, $endTarget.Length - $prefix.Length - 1)
+    if (-not $matched -and $beginTarget.Groups['incoming'].Success -and ($closed -or $end.Length -ge 1000) -and
+        $endTarget.Length -gt $prefix.Length -and $endTarget.StartsWith($prefix, [StringComparison]::Ordinal) -and
+        (-not $closed -or $endTarget.EndsWith('"'))) {
+        $roster = if ($closed) { $endTarget.Substring($prefix.Length, $endTarget.Length - $prefix.Length - 1) } else { $endTarget.Substring($prefix.Length) }
         $rows = $roster.Split('|')
+        $cut = ''
+        if (-not $closed) {
+            $cut = $rows[$rows.Count - 1]
+            $rows = @($rows | Select-Object -First ($rows.Count - 1))
+        }
         $names = @()
         $last = ''
-        $matched = $roster.Length -le 4096 -and $rows.Count -le 15
+        $matched = $roster.Length -le 4096 -and $rows.Count -le 15 -and
+            [regex]::IsMatch($cut, '\A(?:[A-Za-z0-9][A-Za-z0-9 .-]*(?:\.exe=(?:s(?:h(?:a(?:2(?:5(?:6(?::[0-9a-f]{0,64})?)?)?)?)?)?)?)?)?\z')
         foreach ($row in $rows) {
             $item = [regex]::Match($row, '\A([A-Za-z0-9][A-Za-z0-9 .-]*\.exe)=sha256:[0-9a-f]{64}\z')
             if (-not $item.Success -or [string]::CompareOrdinal($item.Groups[1].Value, $last) -le 0) {
@@ -878,7 +889,8 @@ function Assert-UpgradeExclusionLog([string]$Text, [string]$Action = 'BeginUserU
             $last = $item.Groups[1].Value
             $names += $last
         }
-        $matched = $matched -and ('openabstractions.exe' -cin $names) -and ('openabstractionsw.exe' -cin $names)
+        # A cut record shows only the start of the roster.
+        $matched = $matched -and (-not $closed -or (('openabstractions.exe' -cin $names) -and ('openabstractionsw.exe' -cin $names)))
     }
     if (-not ($kind -band 512) -or ((($kind -band 2048) -eq 0) -ne $user) -or -not $matched) {
         throw "$release is not the commit release of the $Action record: $($end.Value)"
