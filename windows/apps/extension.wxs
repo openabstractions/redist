@@ -6,29 +6,30 @@
   application: every name, path and sentence is a preprocessor variable
   build_extension.py passes, and payload.wxs, which it writes, lists the files.
 
-  The application records its folder in a JSON configuration file under the
-  account's roaming application data. FindHostFolder (hostfolder.c, an
-  immediate custom action in the execute sequence) reads it before the launch
-  conditions and sets HostFolder to <folder>\<subfolder>\. OAHOSTCONFIG, when
-  given, names another configuration file of that shape. Install places the
-  extension's files in HostFolder\<name>, and records HostFolder under
-  HKCU\Software\OpenAbstractions\Extensions\<id>; a repair, change or
-  uninstall reads it back from there, so the folder the files went to is the
-  folder they leave. An extension that registers its application also writes
-  the Applications record app.wxs writes, naming its manifest, so the Panel's
-  removal on uninstall matches the extension's own program. Uninstall removes the extension's files, the Python
-  bytecode folders beside them, the files and folders the extension declares it
-  writes, and the folders once they are empty. An extension that declares a
-  Python setup script has it run by its host's venv after install (see
-  RunExtensionSetup). Nothing else is written or removed: no file of the
-  application, no setting of it or of its extension manager.
+  Windows Installer writes only the package's own fixed folder,
+  %LOCALAPPDATA%\Programs\OpenAbstractions\extensions\<id>\<folder>
+  (architect ruling of 2026-12-02). FindHostFolder (hostfolder.c, an
+  immediate custom action in the execute sequence) picks the application's
+  folder before the launch conditions and sets OaHostBase to it, with no
+  trailing separator. It reads the application's JSON configuration file
+  under the account's roaming application data, or OAHOSTCONFIG, then the
+  first ready local installation in the application's own list of its
+  installations, when the extension declares one (HostRecords). After commit,
+  the extension's install-finish program places the extension in that folder
+  and is the one writer there. Repair and uninstall act on the fixed folder
+  only; uninstall removes its files and its empty folders.
 
-  Without the application's configuration, a local folder in it, or with a
-  folder of that name already present and not installed by this package, the
-  package refuses with one sentence and installs nothing. It never downloads
-  or installs the application. Without OpenAbstractions it refuses and names
-  the release page, as app.wxs does.
+  Without the application's configuration or a ready installation in its
+  list, the package refuses with one sentence and installs nothing. It never
+  downloads or installs the application. Without OpenAbstractions it refuses
+  and names the release page, as app.wxs does.
 -->
+<?ifndef InstallFinishFile?>
+  <?define InstallFinishFile = "none"?>
+<?endif?>
+<?ifndef MajorUpgradeSchedule?>
+  <?define MajorUpgradeSchedule = "afterInstallValidate"?>
+<?endif?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="$(var.Title)"
            Manufacturer="$(var.Publisher)"
@@ -37,7 +38,7 @@
            Scope="perUser"
            InstallerVersion="500"
            Compressed="yes">
-    <MajorUpgrade AllowSameVersionUpgrades="yes"
+    <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="$(var.MajorUpgradeSchedule)"
                   DowngradeErrorMessage="A newer $(var.Title) is already installed." />
     <!-- The fresh-install caller has no predecessor to restore. Detect
          every related version without adding it to the removal set. -->
@@ -55,9 +56,8 @@
     <MediaTemplate EmbedCab="yes" />
 
     <!-- FindRecords (oa_records.h, in the package's action library) reads
-         the Panel's program into OaPanel, as in app.wxs, and the folder an
-         earlier install recorded into OaRecordedFolder. Both properties are
-         private and set on every run, so only the registry fills them.
+         the Panel's program into OaPanel, as in app.wxs. The property is
+         private and set on every run, so only the registry fills it.
          FindRecords, FindHostFolder and the launch conditions run in the
          execute sequence only. Windows Installer skips AppSearch there
          whenever the UI sequence has run, and a custom action runs under
@@ -65,7 +65,6 @@
     <InstallUISequence>
       <LaunchConditions Suppress="yes" />
     </InstallUISequence>
-    <Property Id="OaExtensionId" Value="$(var.ExtensionId)" />
     <CustomAction Id="FindRecords" BinaryRef="HostFolderAction" DllEntry="FindRecords"
                   Execute="immediate" Return="check" />
 
@@ -73,114 +72,65 @@
     <Launch Condition="OaPanel OR Installed" Message="$(var.Title) needs OpenAbstractions, which is not installed. Download it from https://github.com/openabstractions/redist/releases/latest, install it, then run this installer again." />
 <?endif?>
 
-    <SetProperty Id="HostFolder" Action="SetRecordedHostFolder" Value="[OaRecordedFolder]" After="FindRecords"
-                 Condition="Installed AND OaRecordedFolder" Sequence="execute" />
-
     <Property Id="OaHostKey" Value="$(var.HostKey)" />
     <Property Id="OaHostSubfolder" Value="$(var.HostSubfolder)" />
-    <Property Id="OaExtensionName" Value="$(var.Folder)" />
     <SetProperty Id="OaHostConfig" Action="SetHostConfig" Value="$(var.HostConfig)" Before="FindRecords" Sequence="execute" />
     <!-- An application folder found elsewhere, such as a portable copy: the
          caller writes a configuration file of the same shape naming that
          folder and passes its full path as OAHOSTCONFIG. -->
     <SetProperty Id="OaHostConfig" Action="SetChosenHostConfig" Value="[OAHOSTCONFIG]" After="SetHostConfig"
                  Condition="OAHOSTCONFIG" Sequence="execute" />
+<?if $(var.HostRecords) != "none" ?>
+    <!-- The application's own list of its installations. When the
+         configuration file names no folder, FindHostFolder takes the first
+         ready local installation the list names, so the package installs
+         without OpenAbstractions choosing the folder first. A chosen folder
+         (OAHOSTCONFIG) still comes first. -->
+    <SetProperty Id="OaHostRecords" Action="SetHostRecords" Value="$(var.HostRecords)" Before="FindRecords"
+                 Condition="NOT OAHOSTCONFIG" Sequence="execute" />
+    <Property Id="OaHostRecordPath" Value="$(var.HostRecordPath)" />
+    <Property Id="OaHostRecordStatus" Value="$(var.HostRecordStatus)" />
+    <Property Id="OaHostRecordReady" Value="$(var.HostRecordReady)" />
+    <Property Id="OaHostRecordSource" Value="$(var.HostRecordSource)" />
+    <Property Id="OaHostRecordRemote" Value="$(var.HostRecordRemote)" />
+    <Property Id="OaHostRecordAddress" Value="$(var.HostRecordAddress)" />
+<?if $(var.HostInstallBase) != "none" ?>
+    <Property Id="OaHostInstallBase" Value="$(var.HostInstallBase)" />
+<?endif?>
+<?endif?>
     <Binary Id="HostFolderAction" SourceFile="$(var.HostFolderDll)" />
     <CustomAction Id="FindHostFolder" BinaryRef="HostFolderAction" DllEntry="FindHostFolder"
                   Execute="immediate" Return="check" />
     <InstallExecuteSequence>
       <Custom Action="FindRecords" After="RefuseFreshExtensionReplacement" />
-      <Custom Action="FindHostFolder" After="SetRecordedHostFolder" Condition="NOT Installed" />
+      <Custom Action="FindHostFolder" After="FindRecords" Condition="NOT Installed" />
     </InstallExecuteSequence>
-    <Launch Condition="Installed OR OaHostFound" Message="$(var.MissingHost)" />
-    <Launch Condition="Installed OR NOT OaHostTaken" Message="$(var.TakenFolder)" />
-
-    <!-- HostFolder's place before FindHostFolder or the record set it; the
-         launch conditions refuse an install without either, so no file is
-         ever placed here. -->
+    <Launch Condition="Installed OR (OaHostFound AND OaHostBase)" Message="$(var.MissingHost)" />
     <StandardDirectory Id="LocalAppDataFolder">
-      <Directory Id="HostFolder" Name="OpenAbstractions-extension-unset">
-        <Directory Id="ExtensionFolder" Name="$(var.Folder)" />
+      <Directory Id="AppProgramsFolder" Name="Programs">
+        <Directory Id="OAFolder" Name="OpenAbstractions">
+          <Directory Id="ExtensionsFolder" Name="extensions">
+            <Directory Id="PackageFolder" Name="$(var.ExtensionId)">
+              <Directory Id="ExtensionFolder" Name="$(var.Folder)" />
+            </Directory>
+          </Directory>
+        </Directory>
       </Directory>
     </StandardDirectory>
 
-    <ComponentGroup Id="ExtensionRecord" Directory="ExtensionFolder">
-      <Component Id="ExtensionRecord">
-        <RegistryValue Root="HKCU" Key="Software\OpenAbstractions\Extensions\$(var.ExtensionId)"
-                       Name="folder" Type="string" Value="[HostFolder]" KeyPath="yes" />
-        <RemoveRegistryKey Root="HKCU" Key="Software\OpenAbstractions\Extensions\$(var.ExtensionId)" Action="removeOnUninstall" />
-      </Component>
-<?if $(var.RegisterApplication) = "yes" ?>
-      <!-- The Applications record app.wxs writes: it names the manifest the
-           Panel registers, whose program is this extension's, in the host's
-           folder. The Panel's removal reads that program when the
-           uninstaller's request arrives, before this record and the files
-           are removed. -->
-      <Component Id="ApplicationRecord">
-        <RegistryValue Root="HKCU" Key="Software\OpenAbstractions\Applications\$(var.ExtensionId)"
-                       Name="manifest" Type="string" Value="[ExtensionFolder]application-manifest.json" KeyPath="yes" />
-      </Component>
-<?endif?>
-    </ComponentGroup>
-
-<?if $(var.PythonSetup) = "yes" ?>
-    <!-- The extension's setup script, run with the pythonw.exe of the venv in
-         the host's folder once the files are in place, as the installing
-         account. Its outcome is ignored: without the venv the install goes
-         on, and the extension does the same work when it first runs. The
-         script bounds its own run, so this synchronous step cannot hold the
-         install. -->
-    <CustomAction Id="RunExtensionSetup" Directory="ExtensionFolder"
-                  ExeCommand="&quot;[HostFolder]$(var.SetupProgram)&quot; -I -B &quot;[ExtensionFolder]$(var.SetupScript)&quot;"
-                  Execute="deferred" Impersonate="yes" Return="$(var.SetupReturn)" />
-<?if $(var.RegisterApplication) = "yes" ?>
-    <SetProperty Id="ValidatePreparedHost" Action="SetValidatePreparedHost" Value="[HostFolder]" Before="ValidatePreparedHost" Sequence="execute" />
-    <CustomAction Id="ValidatePreparedHost" BinaryRef="HostFolderAction" DllEntry="ValidatePreparedHost"
-                  Execute="deferred" Impersonate="yes" Return="check" />
-    <SetProperty Id="RecordPreparedTarget" Action="SetRecordPreparedTarget" Value="[HostFolder]" Before="RecordPreparedTarget" Sequence="execute" />
-    <CustomAction Id="RecordPreparedTarget" BinaryRef="HostFolderAction" DllEntry="RecordPreparedTarget"
-                  Execute="deferred" Impersonate="yes" Return="check" />
-    <CustomAction Id="PrepareTargetRollback" BinaryRef="HostFolderAction" DllEntry="PrepareTargetRollback"
-                  Execute="immediate" Return="check" />
-    <CustomAction Id="RollbackPreparedTarget" BinaryRef="HostFolderAction" DllEntry="RollbackPreparedTarget"
-                  Execute="rollback" Impersonate="yes" Return="check" />
-    <SetProperty Id="ValidateRecordedTarget" Action="SetValidateRecordedTarget" Value="[HostFolder]" Before="ValidateRecordedTarget" Sequence="execute" />
-    <CustomAction Id="ValidateRecordedTarget" BinaryRef="HostFolderAction" DllEntry="ValidateRecordedTarget"
-                  Execute="deferred" Impersonate="yes" Return="check" />
-    <CustomAction Id="ValidateRegistrationHost" BinaryRef="HostFolderAction" DllEntry="ValidateRegistrationHost"
-                  Execute="immediate" Return="check" />
-    <!-- As app.wxs: the Panel registers the manifest without a question. It conveys
-         no registration success, readiness or permission grant to the MSI. -->
-    <CustomAction Id="RegisterApplication" Property="OaPanel"
-                  ExeCommand="--register-application &quot;[ExtensionFolder]application-manifest.json&quot;"
-                  Execute="immediate" Return="asyncNoWait" />
-    <CustomAction Id="CheckRemovalRegistration" BinaryRef="HostFolderAction" DllEntry="CheckRemovalRegistration"
-                  Execute="immediate" Return="check" />
-    <CustomAction Id="RemoveApplication" Property="OaPanel"
-                  ExeCommand="--remove-application $(var.ExtensionId)"
-                  Execute="immediate" Return="asyncNoWait" />
-<?endif?>
+<?if $(var.InstallFinishFile) != "none" ?>
+    <!-- A direct install runs the installed program after commit. The Setup
+         caller passes OAHOSTCONFIG and owns its own enrollment sequence. -->
+    <CustomAction Id="RunExtensionInstallFinish" FileRef="$(var.InstallFinishFile)"
+                  ExeCommand="install-finish --host &quot;[OaHostBase]&quot;" Execute="immediate" Return="ignore" />
     <InstallExecuteSequence>
-<?if $(var.RegisterApplication) = "yes" ?>
-      <Custom Action="ValidatePreparedHost" After="InstallFiles" Condition="NOT REMOVE" />
-      <Custom Action="PrepareTargetRollback" After="ValidatePreparedHost" Condition="NOT REMOVE" />
-      <Custom Action="RollbackPreparedTarget" After="PrepareTargetRollback" Condition="NOT REMOVE" />
-      <Custom Action="RecordPreparedTarget" After="RollbackPreparedTarget" Condition="NOT REMOVE" />
-      <Custom Action="RunExtensionSetup" After="RecordPreparedTarget" Condition="NOT REMOVE" />
-      <Custom Action="ValidateRegistrationHost" After="InstallFinalize" Condition="NOT REMOVE AND NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="RegisterApplication" After="ValidateRegistrationHost" Condition="OaPanel AND NOT REMOVE AND NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="CheckRemovalRegistration" Before="RemoveApplication" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="ValidateRecordedTarget" Before="RemoveFiles" Condition="REMOVE OR Installed" />
-      <Custom Action="RemoveApplication" Before="RemoveFiles" Condition="OaPanel AND OaRemovalRegistrationOwned AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
-<?else?>
-      <Custom Action="RunExtensionSetup" After="InstallFiles" Condition="NOT REMOVE" />
-<?endif?>
+      <Custom Action="RunExtensionInstallFinish" After="InstallFinalize"
+              Condition="OaPanel AND NOT OAHOSTCONFIG AND NOT Installed AND NOT REMOVE AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
 <?endif?>
 
     <Feature Id="Extension" Title="$(var.Title)" AllowAbsent="no">
       <ComponentGroupRef Id="ExtensionFiles" />
-      <ComponentGroupRef Id="ExtensionRecord" />
     </Feature>
   </Package>
 </Wix>

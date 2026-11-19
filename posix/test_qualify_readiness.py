@@ -3,7 +3,7 @@ import json
 from types import SimpleNamespace
 import unittest
 
-from qualify_linux import DEFAULT_CONTRACTS, PROBE, Qualification
+from qualify_linux import DEFAULT_CONTRACTS, PROBE, Failure, Qualification, archive_layout
 
 
 def status_report(contracts=DEFAULT_CONTRACTS, endpoint="/run/user/1000/abstraction/runtime.sock"):
@@ -38,6 +38,18 @@ class FakeQualification(Qualification):
 
 
 class InstallerDescribeReadiness(unittest.TestCase):
+    def test_layout_follows_exact_linux_archive_roster(self):
+        candidate = '0.9.0'
+        published = '0.8.1'  # published version
+        modern = f'openabstractions-{candidate}-linux-x64'
+        legacy = f'abstraction-{published}-linux-arm64'
+        self.assertEqual(archive_layout(modern + '.tar.gz'), (modern, 'openabstractions'))
+        self.assertEqual(archive_layout(legacy + '.tar.gz'), (legacy, 'abstraction'))
+        for name in (f'abstraction-{candidate}-linux-amd64.tar.gz', f'{modern}.tar.gz.bak',
+                     f'elsewhere/{modern}.tar.gz', f'openabstractions-{candidate}-linux-arm64.tar.gz'):
+            with self.subTest(name=name), self.assertRaisesRegex(Failure, 'versioned Linux package roster'):
+                archive_layout(name)
+
     def test_probe_uses_scope_enum_for_every_facade_call(self):
         self.assertEqual(PROBE.count("scope=Scope.LOCAL"), 3)
         self.assertNotIn('scope="local"', PROBE)

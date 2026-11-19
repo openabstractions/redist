@@ -60,7 +60,7 @@ def loaded_image(library, symbol):
     raise ImportError('could not identify the loaded native image')
 """
 
-CODEC_IMPORT = """import ctypes, hashlib, importlib, json, os, platform, sys, sysconfig
+CODEC_IMPORT = """import ctypes, hashlib, importlib, importlib.util, json, os, platform, sys, sysconfig
 """ + NATIVE_IMAGE + """
 paths = sys.argv[1].split(os.pathsep)
 sys.path[:0] = paths
@@ -97,10 +97,14 @@ for name in sys.argv[2:]:
     binding = bindings.get('imports', {}).get(name)
     if binding is not None:
         verify(os.path.realpath(os.path.join(root, binding[0])), *binding)
+    # The spec origin is the file the import executes; an alias module may
+    # replace itself in sys.modules with the package it re-exports.
+    spec = importlib.util.find_spec(name)
+    file = os.path.realpath(spec.origin if spec is not None and spec.origin else '')
     module = importlib.import_module(name)
-    file = os.path.realpath(module.__file__)
-    if not any(os.path.commonpath([os.path.realpath(path), file]) == os.path.realpath(path) for path in paths):
-        raise ImportError(name + ' escaped the selected package target')
+    for loaded_file in (file, os.path.realpath(module.__file__)):
+        if not any(os.path.commonpath([os.path.realpath(path), loaded_file]) == os.path.realpath(path) for path in paths):
+            raise ImportError(name + ' escaped the selected package target')
     if binding is not None:
         verify(file, *binding)
 

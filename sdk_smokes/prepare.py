@@ -160,10 +160,7 @@ def checkout_sources(root: Path, selected: dict[str, dict[str, str]]) -> None:
 
 
 def copy_probe(name: str, out: Path) -> None:
-    source = HERE / name
-    if name == 'j1_comfy_frontend.test.mjs' and HERE.parent.name == 'installer':
-        source = HERE.parents[1] / 'adopters/comfyui/oa_downloads.test.mjs'
-    shutil.copy2(source, out / name)
+    shutil.copy2(HERE / name, out / name)
 
 
 def prepare_python(out: Path, sources: Path, wheel_dir: Path) -> None:
@@ -172,7 +169,7 @@ def prepare_python(out: Path, sources: Path, wheel_dir: Path) -> None:
         raise RuntimeError("one candidate Windows x64 abstraction-ipc wheel required")
     target = out / "python"
     released = [list(wheel_dir.glob(pattern)) for pattern in
-                ("abstraction_facade_client-*.whl", "abstraction_config_protocol-*.whl")]
+                ("abstraction_facade_client-*.whl", "abstraction_config-*.whl")]
     if any(released):
         if any(len(matches) != 1 for matches in released):
             raise RuntimeError("one candidate facade and config Python wheel required")
@@ -274,8 +271,7 @@ def prepare_javascript(out: Path, sources: Path, npm_dir: Path, temporary: Path,
             raise RuntimeError("pinned config source produced no npm package")
     checked(node, npm_cli, "install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund",
             "--no-package-lock", "--prefix", out, *chosen, *config, env=npm_env)
-    for name in ('javascript_probe.mjs', 'j1_selection_probe.mjs', 'j1_application_probe.mjs',
-                 'j1_comfy_frontend.test.mjs'):
+    for name in ('javascript_probe.mjs', 'j1_selection_probe.mjs'):
         copy_probe(name, out)
         checked(node, '--check', out / name, env=npm_env)
 

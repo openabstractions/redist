@@ -1,45 +1,13 @@
 name: verified release candidate
-run-name: candidate ${{ inputs.version }} [oa-job:${{ inputs.oa_job_intent }}]${{ inputs.producer_mode == 'train-graph' && ' [oa-mode:train-graph]' || inputs.producer_mode == 'train' && ' [oa-mode:train]' || '' }}${{ inputs.app_delivery_only == 'comfyui' && ' [oa-app-delivery:comfyui]' || '' }}${{ inputs.core_only && ' [core-only diagnostic; nonpromotable]' || '' }} ${{ inputs.windows_tail_only && ' [windows-tail retained:445994]' || '' }}
+run-name: candidate ${{ inputs.version }} [oa-job:${{ inputs.oa_job_intent }}]${{ inputs.producer_mode == 'train-graph' && ' [oa-mode:train-graph]' || inputs.producer_mode == 'train' && ' [oa-mode:train]' || '' }}
 
 on:
   workflow_dispatch:
     inputs:
-      windows_tail_only:
-        description: Rebuild core MSI containers and Setup using fixed signed run 445994 input roles
-        type: boolean
-        default: false
-      windows_tail_ba_only:
-        description: Rebuild and sign only the Setup BA, retaining signed core and app MSI bytes from run 44642911527
-        type: boolean
-        default: false
-      windows_tail_bundle_resume:
-        description: Resume Setup assembly using the completed signed MSI and BA carrier from run 44736549944
-        type: boolean
-        default: false
-      windows_tail_sign_resume:
-        description: Resume signing and verification using the completed raw Setup bundle from run 44647416372
-        type: boolean
-        default: false
-      core_only:
-        description: Core-only signed installer diagnostic; excludes all applications and cannot be promoted
-        type: boolean
-        default: false
-      diagnostic_host_sign_only:
-        description: Sign only the exact reviewed ComfySelf1829 host copy; no build or release
-        type: boolean
-        default: false
-      diagnostic_input_release_id:
-        description: Same-repository unpublished exact-host staging draft ID
-        type: string
-        default: ''
-      diagnostic_input_asset_id:
-        description: Exact reviewed host asset ID in that draft
-        type: string
-        default: ''
       producer_mode:
-        description: Train producer; train-graph checks inputs; legacy is reserved for the exact-host diagnostic
+        description: Train producer; train-graph checks inputs
         type: choice
-        options: [legacy, train-graph, train]
+        options: [train-graph, train]
         default: train
       source_sha:
         description: Exact prepared public redist commit for this dispatch
@@ -80,20 +48,6 @@ on:
         type: string
         required: false
         default: ''
-      app_producer_only:
-        description: Explicit first app producer; measures artifacts without enabling Setup or drafting a release
-        type: choice
-        options: [none, comfyui]
-        default: none
-      app_delivery_only:
-        description: Complete only the selected Comfy final delivery and authenticated Panel pin input; no core, draft or publication
-        type: choice
-        options: [none, comfyui]
-        default: none
-      comfyui_producer_adopter_commit:
-        description: Exact approved public ComfyUI adopter commit for producer-only mode
-        type: string
-        default: ''
       oa_job_intent:
         description: Stable OA Job intent ID for exact dispatch recovery
         type: string
@@ -118,18 +72,8 @@ env:
   # Resolved manifest and config are retained in PosixNative1743 image provenance.
   CLIENT_MANYLINUX_IMAGE: quay.io/pypa/manylinux_2_28_x86_64@sha256:e0adf18521ad35192df733a6c62d35df7801957d24e0470238aacecfab2188a3
   CLIENT_MANYLINUX_CONFIG: sha256:e9156ba0a5e68ec0da2eac7253109eea135e52291ffac058c26cd770685a684d
-  # C declares P here only after real producer review. Empty means the strict
-  # legacy same-run path. IDs/digests/inputs and derived evidence are literal
-  # reviewed source inputs, never downloaded sidecar authority.
-  CORE_ONLY: ${{ inputs.core_only && 'true' || 'false' }}
-  COMFYUI_DELIVERY: official-extension
-  APP_PRODUCERS: '{}'
-  APP_PRODUCER_ONLY: ${{ inputs.app_producer_only || 'none' }}
-  APP_DELIVERY_ONLY: ${{ inputs.app_delivery_only || 'none' }}
   PRODUCER_MODE: ${{ inputs.producer_mode }}
   SIGNING_PROBE_ONLY: ${{ inputs.signing_probe_only }}
-  DIAGNOSTIC_HOST_SIGN_ONLY: ${{ inputs.diagnostic_host_sign_only }}
-  COMFYUI_PRODUCER_ADOPTER_COMMIT: ${{ inputs.comfyui_producer_adopter_commit }}
 
 jobs:
   source-guard:
@@ -140,184 +84,13 @@ jobs:
       - name: verify the exact prepared public source
         env:
           EXPECTED_SOURCE_SHA: ${{ inputs.source_sha }}
-          WINDOWS_TAIL_ONLY: ${{ inputs.windows_tail_only }}
-          WINDOWS_TAIL_BA_ONLY: ${{ inputs.windows_tail_ba_only }}
-          WINDOWS_TAIL_BUNDLE_RESUME: ${{ inputs.windows_tail_bundle_resume }}
-          WINDOWS_TAIL_SIGN_RESUME: ${{ inputs.windows_tail_sign_resume }}
-          TAIL_VERSION: ${{ inputs.version }}
         run: |
           if [[ ! "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ || "$EXPECTED_SOURCE_SHA" != "$GITHUB_SHA" ]]; then
             echo 'FAIL dispatch requires the exact prepared public redist SHA'
             exit 1
           fi
-          if [ "$WINDOWS_TAIL_BUNDLE_RESUME" = true ] && [ "$WINDOWS_TAIL_ONLY" != true ]; then
-            echo 'FAIL windows_tail_bundle_resume requires windows_tail_only'
-            exit 1
-          fi
-          if [ "$WINDOWS_TAIL_SIGN_RESUME" = true ]; then
-            [ "$WINDOWS_TAIL_ONLY" = true ] && [ "$WINDOWS_TAIL_BUNDLE_RESUME" != true ] || {
-              echo 'FAIL windows_tail_sign_resume requires windows_tail_only and excludes windows_tail_bundle_resume'
-              exit 1
-            }
-          fi
-          if [ "$WINDOWS_TAIL_BA_ONLY" = true ]; then
-            [ "$WINDOWS_TAIL_ONLY" = true ] && [ "$WINDOWS_TAIL_BUNDLE_RESUME" != true ] && [ "$WINDOWS_TAIL_SIGN_RESUME" != true ] || {
-              echo 'FAIL windows_tail_ba_only requires windows_tail_only and excludes bundle/sign resume'
-              exit 1
-            }
-          fi
-          if [ "$WINDOWS_TAIL_ONLY" = true ]; then
-            [ "$TAIL_VERSION" = v0.8.0 ] && [ "$PRODUCER_MODE" = train ] &&
-              [ "$CORE_ONLY" != true ] && [ "$SIGNING_PROBE_ONLY" != true ] &&
-              [ "$DIAGNOSTIC_HOST_SIGN_ONLY" != true ] &&
-              [ "$APP_PRODUCER_ONLY" = none ] && [ "$APP_DELIVERY_ONLY" = none ] || {
-                echo 'FAIL windows_tail_only requires the exact full-scope 0.8.0 retained-input branch'
-                exit 1
-              }
-          fi
-  diagnostic-host-intake:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (inputs.app_delivery_only != 'comfyui' && (inputs.diagnostic_host_sign_only && !inputs.signing_probe_only && inputs.producer_mode == 'legacy' && inputs.app_producer_only == 'none' && inputs.version == 'v0.8.0' && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release/0.8.0' && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis'))) }}
-    needs: source-guard
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      # The existing draft canary proved contents:read receives HTTP 403.
-      # This isolated job has no signing secrets or mutation commands.
-      contents: write
-    outputs:
-      artifact-attempt: ${{ github.run_attempt }}
-      artifact-id: ${{ steps.artifact.outputs.artifact-id }}
-      artifact-digest: ${{ steps.artifact.outputs.artifact-digest }}
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-        with:
-          ref: ${{ github.sha }}
-      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
-        with:
-          python-version: '3.12'
-      - name: admit exact reviewed unsigned host before credentials
-        env:
-          GH_TOKEN: ${{ github.token }}
-          INPUT_RELEASE_ID: ${{ inputs.diagnostic_input_release_id }}
-          INPUT_ASSET_ID: ${{ inputs.diagnostic_input_asset_id }}
-        run: >-
-          python3 windows/windows_signing.py diagnostic-host intake --root diagnostic-host
-          --source "$GITHUB_SHA" --release-id "$INPUT_RELEASE_ID" --asset-id "$INPUT_ASSET_ID"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        id: artifact
-        with:
-          name: diagnostic-comfy-self1829-unsigned-${{ github.run_attempt }}
-          path: diagnostic-host/
-          if-no-files-found: error
-  diagnostic-host-sign:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (inputs.app_delivery_only != 'comfyui' && (inputs.diagnostic_host_sign_only))) }}
-    needs: [source-guard, diagnostic-host-intake]
-    runs-on: windows-latest
-    timeout-minutes: 20
-    environment: signing
-    permissions:
-      contents: read
-      actions: read
-    env:
-      OA_CERTUM_SIGNING_ONLY: '1'
-      INTAKE_ATTEMPT: ${{ needs.diagnostic-host-intake.outputs.artifact-attempt }}
-    outputs:
-      artifact-attempt: ${{ github.run_attempt }}
-      intake-attempt: ${{ needs.diagnostic-host-intake.outputs.artifact-attempt }}
-      artifact-id: ${{ steps.artifact.outputs.artifact-id }}
-      artifact-digest: ${{ steps.artifact.outputs.artifact-digest }}
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-        with:
-          ref: ${{ github.sha }}
-      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
-        with:
-          python-version: '3.12'
-      - name: consume exact same-run unsigned artifact before credentials
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_ID: ${{ needs.diagnostic-host-intake.outputs.artifact-id }}
-          ARTIFACT_DIGEST: ${{ needs.diagnostic-host-intake.outputs.artifact-digest }}
-          ARTIFACT_ATTEMPT: ${{ needs.diagnostic-host-intake.outputs.artifact-attempt }}
-        run: >-
-          python3 windows/windows_signing.py consume --artifact-id "$ARTIFACT_ID"
-          --digest "$ARTIFACT_DIGEST" --name "diagnostic-comfy-self1829-unsigned-$ARTIFACT_ATTEMPT"
-          --source "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$ARTIFACT_ATTEMPT" --out diagnostic-host
-      - name: revalidate exact unsigned host before credentials
-        run: >-
-          python3 windows/windows_signing.py diagnostic-host check --root diagnostic-host --source "$GITHUB_SHA"
-          --intake-attempt "$INTAKE_ATTEMPT"
-      - name: exact pinned Microsoft signature tools
-        run: python3 windows/windows_signing.py prepare-tools --root "$RUNNER_TEMP/signing-tools" --github-env "$GITHUB_ENV"
-      - name: download pinned SimplySign Desktop installer
-        shell: pwsh
-        run: |
-          $policy = Get-Content windows/certum_simplysign.json -Raw | ConvertFrom-Json
-          Invoke-WebRequest -Uri $policy.installer.url -OutFile "$env:RUNNER_TEMP/simplysign.msi"
-      - name: connect exact reviewed signing identity
-        shell: pwsh
-        env:
-          CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
-          CERTUM_OTP_URI: ${{ secrets.CERTUM_OTP_URI }}
-        run: >-
-          ./windows/certum_simplysign.ps1 -Mode Connect
-          -InstallerPath "$env:RUNNER_TEMP/simplysign.msi"
-          -SessionPath "$env:RUNNER_TEMP/signing-session.json"
-      - name: sign only the admitted copy and compare every payload byte
-        run: >-
-          python3 windows/windows_signing.py diagnostic-host sign --root diagnostic-host
-          --source "$GITHUB_SHA" --intake-attempt "$INTAKE_ATTEMPT" --policy windows/certum_simplysign.json --signtool "$SIGNTOOL"
-      - name: disconnect owned signing session
-        if: always()
-        shell: pwsh
-        run: >-
-          ./windows/certum_simplysign.ps1 -Mode Disconnect
-          -SessionPath "$env:RUNNER_TEMP/signing-session.json"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        id: artifact
-        with:
-          name: diagnostic-comfy-self1829-signed-${{ github.run_attempt }}
-          path: diagnostic-host/
-          if-no-files-found: error
-  diagnostic-host-verify:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (inputs.app_delivery_only != 'comfyui' && (inputs.diagnostic_host_sign_only))) }}
-    needs: [source-guard, diagnostic-host-sign]
-    runs-on: windows-latest
-    permissions:
-      contents: read
-      actions: read
-    env:
-      INTAKE_ATTEMPT: ${{ needs.diagnostic-host-sign.outputs.intake-attempt }}
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-        with:
-          ref: ${{ github.sha }}
-      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
-        with:
-          python-version: '3.12'
-      - name: consume exact same-run signed artifact
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_ID: ${{ needs.diagnostic-host-sign.outputs.artifact-id }}
-          ARTIFACT_DIGEST: ${{ needs.diagnostic-host-sign.outputs.artifact-digest }}
-          ARTIFACT_ATTEMPT: ${{ needs.diagnostic-host-sign.outputs.artifact-attempt }}
-        run: >-
-          python3 windows/windows_signing.py consume --artifact-id "$ARTIFACT_ID"
-          --digest "$ARTIFACT_DIGEST" --name "diagnostic-comfy-self1829-signed-$ARTIFACT_ATTEMPT"
-          --source "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$ARTIFACT_ATTEMPT" --out diagnostic-host
-      - name: exact pinned Microsoft signature tools
-        run: python3 windows/windows_signing.py prepare-tools --root "$RUNNER_TEMP/signing-tools" --github-env "$GITHUB_ENV"
-      - name: independent normal signature and unchanged payload resource verification
-        run: >-
-          python3 windows/windows_signing.py diagnostic-host verify --root diagnostic-host
-          --source "$GITHUB_SHA" --intake-attempt "$INTAKE_ATTEMPT" --policy windows/certum_simplysign.json --signtool "$SIGNTOOL"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: diagnostic-comfy-self1829-verified-${{ github.run_attempt }}
-          path: diagnostic-host/
-          if-no-files-found: error
   train-graph:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (inputs.app_delivery_only != 'comfyui' && (!inputs.diagnostic_host_sign_only && (inputs.producer_mode == 'train-graph')))) }}
+    if: ${{ needs.source-guard.result == 'success' && inputs.producer_mode == 'train-graph' }}
     needs: source-guard
     runs-on: ubuntu-latest
     permissions:
@@ -327,6 +100,8 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           ref: ${{ github.sha }}
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
       - name: validate the exact source-bound graph candidate branch
         env:
           RELEASE_VERSION: ${{ inputs.version }}
@@ -354,23 +129,18 @@ jobs:
           path: public-go-graph.zip
           if-no-files-found: error
   candidate:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && ((!inputs.diagnostic_host_sign_only && inputs.producer_mode != 'train-graph') || inputs.app_delivery_only == 'comfyui')) }}
+    if: ${{ needs.source-guard.result == 'success' && inputs.producer_mode != 'train-graph' }}
     needs: source-guard
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.candidate.outputs.sha }}
       version: ${{ steps.candidate.outputs.version }}
-      comfyui: ${{ steps.optional-apps.outputs.comfyui }}
-      comfyui-predecessor: ${{ steps.optional-apps.outputs.comfyui-predecessor }}
-      opencode: ${{ steps.optional-apps.outputs.opencode }}
-      lemonade: ${{ steps.optional-apps.outputs.lemonade }}
-      required-products: ${{ steps.optional-apps.outputs.required-products }}
-      installer-comfyui: ${{ steps.optional-apps.outputs.installer-comfyui }}
-      native-comfyui: ${{ steps.optional-apps.outputs.native-comfyui }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           ref: ${{ github.sha }}
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
       - name: validate an untagged candidate
         id: candidate
         env:
@@ -405,18 +175,10 @@ jobs:
           [ -z "$refs" ] || { echo 'FAIL release tag already exists; choose a new version'; exit 1; }
           printf 'sha=%s\nversion=%s\n' "$sha" "${RELEASE_VERSION#v}" >> "$GITHUB_OUTPUT"
 
-      - name: select authored optional app producers
-        id: optional-apps
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
-          CANDIDATE_SHA: ${{ steps.candidate.outputs.sha }}
-        run: |
-          python3 scripts/train/steps/select_app_producers.py
-
   # A-SIGN1: owned drafts require contents:write (read-only canary returned 403).
   # Intake jobs have no secrets or mutation commands; build consumers stay read-only.
   pytorch-input:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (inputs.app_delivery_only != 'comfyui' && (!inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (!inputs.signing_probe_only && (inputs.app_producer_only == 'none' || inputs.app_producer_only == '')))))) }}
+    if: ${{ needs.source-guard.result == 'success' && inputs.producer_mode != 'train-graph' && !inputs.signing_probe_only }}
     needs: [source-guard, candidate]
     runs-on: ubuntu-latest
     permissions:
@@ -433,6 +195,8 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
           python-version: '3.12'
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
       - name: select the authored PyTorch executable
         id: selected
         run: |
@@ -462,119 +226,8 @@ jobs:
           path: pytorch-input/
           compression-level: 0
           if-no-files-found: error
-  windows-app-delivery:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (!inputs.core_only && !inputs.diagnostic_host_sign_only && (inputs.producer_mode == 'train' && !inputs.signing_probe_only && needs.candidate.outputs.native-comfyui == 'true'))) }}
-    needs: [source-guard, candidate, windows-app-sign]
-    runs-on: windows-latest
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      comfyui-artifact: ${{ steps.comfy-final.outputs.artifact }}
-      comfyui-source-commit: ${{ steps.comfy-final.outputs.source_commit }}
-      comfyui-artifact-id: ${{ steps.comfy-artifact.outputs.artifact-id }}
-      comfyui-artifact-digest: ${{ steps.comfy-artifact.outputs.artifact-digest }}
-      comfyui-artifact-attempt: ${{ github.run_attempt }}
-    env:
-      CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-        with:
-          ref: ${{ github.sha }}
-      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
-        with:
-          python-version: '3.12'
-      - name: exact pinned Microsoft signature tools
-        run: python3 windows/windows_signing.py prepare-tools --root "$RUNNER_TEMP/signing-tools" --github-env "$GITHUB_ENV"
-      - name: assemble authenticated application delivery before Panel compilation
-        id: comfy-final
-        if: inputs.producer_mode == 'train' && needs.candidate.outputs.native-comfyui == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-          APP_CONTEXT_ARTIFACT_ID: ${{ needs.windows-app-sign.outputs.artifact-id }}
-          APP_CONTEXT_ARTIFACT_DIGEST: ${{ needs.windows-app-sign.outputs.artifact-digest }}
-          APP_CONTEXT_ARTIFACT_ATTEMPT: ${{ needs.windows-app-sign.outputs.artifact-attempt }}
-          DESKTOP_SIGNED_RECEIPT_SHA256: ${{ needs.windows-app-sign.outputs.desktop-receipt-sha256 }}
-          DESKTOP_SIGNED_RECEIPT_BYTES: ${{ needs.windows-app-sign.outputs.desktop-receipt-bytes }}
-          DESKTOP_SIGNER_ATTEMPT: ${{ needs.windows-app-sign.outputs.desktop-signer-attempt }}
-        run: |
-          python3 windows/windows_signing.py consume --artifact-id "$APP_CONTEXT_ARTIFACT_ID" --digest "$APP_CONTEXT_ARTIFACT_DIGEST" \
-            --name "windows-app-signed-$APP_CONTEXT_ARTIFACT_ATTEMPT" --source "$CANDIDATE_SHA" \
-            --run-id "$GITHUB_RUN_ID" --attempt "$APP_CONTEXT_ARTIFACT_ATTEMPT" --out signed-msis --receipt signed-msis/artifact-intake.json
-          python3 scripts/train/steps/build_application_msis.py --phase assemble-final
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        id: comfy-artifact
-        if: inputs.producer_mode == 'train' && needs.candidate.outputs.native-comfyui == 'true'
-        with:
-          name: ${{ steps.comfy-final.outputs.artifact }}
-          path: final-apps/comfyui/
-          if-no-files-found: error
-
-
-  backend-data:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (!inputs.core_only && inputs.producer_mode == 'train' && needs.candidate.outputs.native-comfyui == 'true' && needs.windows-app-delivery.result == 'success' && (needs.app_comfyui.result == 'success' || (needs.candidate.outputs.native-comfyui != 'true' && needs.app_comfyui.result == 'skipped')) && !inputs.diagnostic_host_sign_only && !inputs.signing_probe_only && inputs.app_producer_only == 'none')) }}
-    needs: [source-guard, candidate, windows-app-delivery, app_comfyui]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      actions: read
-    env:
-      CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-      CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      COMFY_FINAL_ARTIFACT_ID: ${{ needs.windows-app-delivery.outputs.comfyui-artifact-id }}
-      COMFY_FINAL_ARTIFACT_DIGEST: ${{ needs.windows-app-delivery.outputs.comfyui-artifact-digest }}
-      COMFY_FINAL_ARTIFACT_ATTEMPT: ${{ needs.windows-app-delivery.outputs.comfyui-artifact-attempt }}
-      COMFY_BACKEND_ARTIFACT_ID: ${{ needs.app_comfyui.outputs.artifact-id }}
-      COMFY_BACKEND_ARTIFACT_DIGEST: ${{ needs.app_comfyui.outputs.artifact-digest }}
-      COMFY_BACKEND_ARTIFACT_ATTEMPT: ${{ needs.app_comfyui.outputs.artifact-attempt }}
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-        with:
-          ref: ${{ github.sha }}
-      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
-        with:
-          python-version: '3.12'
-      - name: publish exact DATA parts after signed application producer verification
-        run: python3 scripts/train/steps/build_application_msis.py --phase publish-data
-
-  windows-app-catalogue:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (!inputs.core_only && needs.backend-data.result == 'success' && !inputs.diagnostic_host_sign_only && inputs.producer_mode == 'train' && !inputs.signing_probe_only && inputs.app_producer_only == 'none' && inputs.app_delivery_only == 'comfyui' && needs.candidate.outputs.native-comfyui == 'true')) }}
-    needs: [source-guard, candidate, windows-app-delivery, backend-data]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read
-    env:
-      CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-      CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-        with:
-          ref: ${{ github.sha }}
-      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
-        with:
-          python-version: '3.12'
-      - name: receive exact successful final delivery through authenticated API intake
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          COMFY_FINAL_ARTIFACT_ID: ${{ needs.windows-app-delivery.outputs.comfyui-artifact-id }}
-          COMFY_FINAL_ARTIFACT_DIGEST: ${{ needs.windows-app-delivery.outputs.comfyui-artifact-digest }}
-          COMFY_FINAL_ARTIFACT_ATTEMPT: ${{ needs.windows-app-delivery.outputs.comfyui-artifact-attempt }}
-        run: python3 scripts/train/steps/build_application_msis.py --phase stage-final
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: panel-catalogue-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/panel-catalogue/panel-catalogue.json
-            ${{ runner.temp }}/panel-catalogue/panel-catalogue-input.json
-          if-no-files-found: error
-
   installer-prior-input:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (inputs.app_delivery_only != 'comfyui' && (!inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (!inputs.signing_probe_only && (inputs.app_producer_only == 'none' || inputs.app_producer_only == '')))))) }}
+    if: ${{ needs.source-guard.result == 'success' && inputs.producer_mode != 'train-graph' && !inputs.signing_probe_only }}
     needs: [source-guard, candidate]
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -596,11 +249,13 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
         with:
           python-version: '3.12'
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
       - name: select source-authored installer predecessor descriptor
         id: select
         run: |
           if [ -f installer-priors.json ]; then echo 'enabled=true' >> "$GITHUB_OUTPUT"; fi
-      - name: receive original installer predecessor bundles from owned draft
+      - name: receive original installer predecessor bundles from pinned GitHub inputs
         if: steps.select.outputs.enabled == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -634,8 +289,8 @@ jobs:
           if-no-files-found: error
 
   windows-build:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && ((inputs.core_only && !cancelled() && inputs.producer_mode == 'train' && !inputs.signing_probe_only && !inputs.diagnostic_host_sign_only && inputs.app_producer_only == 'none' && inputs.app_delivery_only == 'none' && needs.candidate.result == 'success' && needs.pytorch-input.result == 'success' && needs.installer-prior-input.result == 'success') || (!inputs.core_only && needs.windows-app-sign.result == 'success' && (inputs.app_delivery_only != 'comfyui' && (!inputs.diagnostic_host_sign_only && (!cancelled() && needs.candidate.result == 'success' && needs.pytorch-input.result == 'success' && needs.installer-prior-input.result == 'success' && ((inputs.producer_mode == 'train' && needs.candidate.outputs.native-comfyui == 'true' && needs.windows-app-delivery.result == 'success' && needs.backend-data.result == 'success') || ((inputs.producer_mode != 'train' || needs.candidate.outputs.native-comfyui != 'true') && needs.windows-app-delivery.result == 'skipped' && needs.backend-data.result == 'skipped')) && inputs.producer_mode != 'train-graph' && (!inputs.signing_probe_only && (inputs.app_producer_only == 'none' || inputs.app_producer_only == '')))))))) }}
-    needs: [source-guard, candidate, pytorch-input, installer-prior-input, windows-app-delivery, windows-app-sign, backend-data]
+    if: ${{ needs.source-guard.result == 'success' && !cancelled() && inputs.producer_mode == 'train' && !inputs.signing_probe_only && needs.candidate.result == 'success' && needs.pytorch-input.result == 'success' && needs.installer-prior-input.result == 'success' }}
+    needs: [source-guard, candidate, pytorch-input, installer-prior-input]
     runs-on: windows-latest
     permissions:
       contents: read
@@ -644,9 +299,6 @@ jobs:
       CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
       GOTOOLCHAIN: local
     outputs:
-      panel-catalogue-artifact-id: ${{ steps.panel-catalogue.outputs.artifact-id }}
-      panel-catalogue-artifact-digest: ${{ steps.panel-catalogue.outputs.artifact-digest }}
-      panel-catalogue-artifact-attempt: ${{ github.run_attempt }}
       engine-artifact-id: ${{ steps.engines.outputs.artifact-id }}
       engine-artifact-digest: ${{ steps.engines.outputs.artifact-digest }}
       artifact-attempt: ${{ github.run_attempt }}
@@ -659,6 +311,8 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
         with:
           python-version: '3.12'
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
 
       - name: verify and consume the exact immutable PyTorch input artifact
         if: needs.pytorch-input.outputs.artifact-id != ''
@@ -748,7 +402,7 @@ jobs:
           python3 scripts/module_provenance.py --prepared-graph public-go-graph.zip --prepared-sidecar public-go-graph.json --release-version "$TRAIN_VERSION" --prepared-directory "$RUNNER_TEMP/prepared-go-inputs" --workflow-environment --output module-provenance.json
 
 
-      - name: prepare signature verification for signed OpenCode catalogue intake
+      - name: prepare signature verification tools
         if: inputs.producer_mode == 'train'
         run: python3 windows/windows_signing.py prepare-tools --root "$RUNNER_TEMP/signing-tools" --github-env "$GITHUB_ENV"
 
@@ -761,29 +415,6 @@ jobs:
           dotnet tool install --global wix --version "$WIX_VERSION" --configfile "$WIX_NUGET_CONFIG"
           echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
 
-      - name: receive completed application delivery and generate Panel catalogue input
-        if: inputs.producer_mode == 'train' && needs.candidate.outputs.native-comfyui == 'true'
-        env:
-          PANEL_OPENCODE_SIGNED: '1'
-          OPENCODE_SIGNED_ID: ${{ needs.windows-app-sign.outputs.artifact-id }}
-          OPENCODE_SIGNED_DIGEST: ${{ needs.windows-app-sign.outputs.artifact-digest }}
-          OPENCODE_SIGNED_ATTEMPT: ${{ needs.windows-app-sign.outputs.artifact-attempt }}
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-          COMFY_FINAL_ARTIFACT_ID: ${{ needs.windows-app-delivery.outputs.comfyui-artifact-id }}
-          COMFY_FINAL_ARTIFACT_DIGEST: ${{ needs.windows-app-delivery.outputs.comfyui-artifact-digest }}
-          COMFY_FINAL_ARTIFACT_ATTEMPT: ${{ needs.windows-app-delivery.outputs.comfyui-artifact-attempt }}
-        run: python3 scripts/train/steps/build_application_msis.py --phase stage-final
-      - name: generate explicit passive Panel catalogue input
-        if: inputs.producer_mode == 'train' && needs.candidate.outputs.native-comfyui != 'true'
-        env:
-          OPENCODE_SIGNED_ID: ${{ needs.windows-app-sign.outputs.artifact-id }}
-          OPENCODE_SIGNED_DIGEST: ${{ needs.windows-app-sign.outputs.artifact-digest }}
-          OPENCODE_SIGNED_ATTEMPT: ${{ needs.windows-app-sign.outputs.artifact-attempt }}
-          GH_TOKEN: ${{ github.token }}
-          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-        run: python3 scripts/train/steps/build_application_msis.py --phase panel-inputs
       - name: consume and revalidate immutable installer predecessor input before Panel compilation
         if: inputs.producer_mode == 'train'
         env:
@@ -797,20 +428,16 @@ jobs:
               --artifact-id "$INPUT_ARTIFACT_ID" --digest "$INPUT_ARTIFACT_DIGEST" \
               --name "abstraction-installer-prior-inputs-$INPUT_ARTIFACT_ATTEMPT" \
               --source "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$INPUT_ARTIFACT_ATTEMPT" \
-              --out "$RUNNER_TEMP/panel-catalogue/installer-priors"
+              --out "$RUNNER_TEMP/panel-input/installer-priors"
             python3 windows/windows_signing.py check-installer-priors \
-              --prior-descriptor installer-priors.json --root "$RUNNER_TEMP/panel-catalogue/installer-priors" \
+              --prior-descriptor installer-priors.json --root "$RUNNER_TEMP/panel-input/installer-priors" \
               --artifact-attempt "$INPUT_ARTIFACT_ATTEMPT"
           fi
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        id: panel-catalogue
-        if: inputs.producer_mode == 'train'
+        if: inputs.producer_mode == 'train' && hashFiles('installer-priors.json') != ''
         with:
-          name: panel-catalogue-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/panel-catalogue/panel-catalogue.json
-            ${{ runner.temp }}/panel-catalogue/panel-catalogue-input.json
-            ${{ runner.temp }}/panel-catalogue/installer-priors/
+          name: panel-input-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/panel-input/installer-priors/
           if-no-files-found: error
 
       - name: build from selected verified module inputs
@@ -819,13 +446,11 @@ jobs:
           PRODUCER_MODE: ${{ inputs.producer_mode }}
           GOOS: windows
           GOFLAGS: -trimpath
-          PANEL_APPS: ${{ needs.candidate.outputs.native-comfyui == 'true' && '["comfyui"]' || '[]' }}
         run: |
           python3 scripts/module_provenance.py --tools tools.tsv --observe-windows-builds . \
             --provenance module-provenance.json --output windows-build-observation.json --build-phase providers \
-            --panel-catalogue-directory "$RUNNER_TEMP/panel-catalogue" \
-            --panel-proxy "$RUNNER_TEMP/prepared-go-inputs/proxy" \
-            --panel-apps "$PANEL_APPS"
+            --panel-input-directory "$RUNNER_TEMP/panel-input" \
+            --panel-proxy "$RUNNER_TEMP/prepared-go-inputs/proxy"
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
@@ -925,7 +550,7 @@ jobs:
           path: windows-engine-inputs/
           if-no-files-found: error
   windows-native-build:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (!inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (!inputs.signing_probe_only && (inputs.app_producer_only == 'none' || inputs.app_producer_only == '' || inputs.app_producer_only == 'comfyui'))))) }}
+    if: ${{ needs.source-guard.result == 'success' && inputs.producer_mode != 'train-graph' && !inputs.signing_probe_only }}
     needs: [source-guard, candidate]
     runs-on: windows-latest
     env:
@@ -941,6 +566,8 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
         with:
           python-version: '3.12'
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
 
       - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
         with:
@@ -981,6 +608,7 @@ jobs:
             fi
             printf 'ok    %s from %s %s\n' "$package" "$repository" "$commit"
           done < npm.rows
+          python3 scripts/remove_adopters.py sources/*
 
       - name: validate selected native source families
         run: python3 windows/windows_signing.py check-native-source --pypi pypi.tsv --npm npm.tsv --native-roster pypi.tsv --root sources --github-env "$GITHUB_ENV"
@@ -994,7 +622,7 @@ jobs:
           test "$(node --version)" = v22.23.3 || { printf 'FAIL  Node build version changed\n'; exit 1; }
           options=()
           if [ "$RUNNER_OS" = Windows ]; then options=(--windows); fi
-          python3 sources/abstractions/adopters/opencode/node_build_inputs.py \
+          python3 scripts/node_build_inputs.py \
             --output-root build/node-inputs "${options[@]}"
           printf 'NODE_INCLUDE_DIR=%s\n' "$PWD/build/node-inputs/node-api-headers/include" >> "$GITHUB_ENV"
           if [ "$RUNNER_OS" = Windows ]; then
@@ -1082,7 +710,7 @@ jobs:
           if-no-files-found: error
 
   windows-sdk-sign:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (!inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (always() && !inputs.signing_probe_only && needs.windows-native-build.result == 'success' && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch' && (inputs.producer_mode == 'train' && github.ref == format('refs/heads/release/{0}', needs.candidate.outputs.version)) && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis')))) }}
+    if: ${{ needs.source-guard.result == 'success' && inputs.producer_mode != 'train-graph' && always() && !inputs.signing_probe_only && needs.windows-native-build.result == 'success' && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch' && inputs.producer_mode == 'train' && github.ref == format('refs/heads/release/{0}', needs.candidate.outputs.version) && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis' }}
     needs: [source-guard, candidate, windows-native-build]
     runs-on: windows-latest
     timeout-minutes: 20
@@ -1103,6 +731,8 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
         with:
           python-version: '3.12'
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
       - name: consume exact windows-native-raw producer bytes
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1148,7 +778,7 @@ jobs:
           if-no-files-found: error
 
   windows-pe-sign:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (inputs.app_delivery_only != 'comfyui' && (!inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (always() && !inputs.signing_probe_only && needs.windows-sdk-sign.result == 'success' && (needs.windows-build.result == 'success' || (inputs.app_producer_only == 'comfyui' && needs.windows-build.result == 'skipped')) && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch' && (inputs.producer_mode == 'train' && github.ref == format('refs/heads/release/{0}', needs.candidate.outputs.version)) && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis'))))) }}
+    if: ${{ needs.source-guard.result == 'success' && inputs.producer_mode != 'train-graph' && always() && !inputs.signing_probe_only && needs.windows-sdk-sign.result == 'success' && needs.windows-build.result == 'success' && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch' && inputs.producer_mode == 'train' && github.ref == format('refs/heads/release/{0}', needs.candidate.outputs.version) && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis' }}
     needs: [source-guard, candidate, windows-build, windows-sdk-sign]
     runs-on: windows-latest
     timeout-minutes: 20
@@ -1169,6 +799,8 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
         with:
           python-version: '3.12'
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
       - if: needs.windows-build.result == 'success'
         name: consume exact windows-raw producer bytes
         env:
@@ -1229,7 +861,7 @@ jobs:
           path: signed/
           if-no-files-found: error
   windows-runtime-build:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && !cancelled() && needs.candidate.result == 'success' && (!inputs.diagnostic_host_sign_only && inputs.producer_mode == 'train' && needs.windows-pe-sign.result == 'success')) }}
+    if: ${{ needs.source-guard.result == 'success' && !cancelled() && needs.candidate.result == 'success' && inputs.producer_mode == 'train' && needs.windows-pe-sign.result == 'success' }}
     needs: [source-guard, candidate, windows-pe-sign]
     runs-on: windows-latest
     env:
@@ -1248,6 +880,8 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
         with:
           python-version: '3.12'
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with:
           go-version: '1.26.5'
@@ -1313,7 +947,7 @@ jobs:
           if-no-files-found: error
 
   windows-runtime-sign:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (inputs.producer_mode == 'train' && inputs.app_delivery_only != 'comfyui' && (!inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (always() && !inputs.signing_probe_only && needs.windows-sdk-sign.result == 'success' && (needs.windows-runtime-build.result == 'success' || (inputs.app_producer_only == 'comfyui' && needs.windows-runtime-build.result == 'skipped')) && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch' && (inputs.producer_mode == 'train' && github.ref == format('refs/heads/release/{0}', needs.candidate.outputs.version)) && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis'))))) }}
+    if: ${{ needs.source-guard.result == 'success' && inputs.producer_mode == 'train' && inputs.producer_mode != 'train-graph' && always() && !inputs.signing_probe_only && needs.windows-sdk-sign.result == 'success' && needs.windows-runtime-build.result == 'success' && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch' && inputs.producer_mode == 'train' && github.ref == format('refs/heads/release/{0}', needs.candidate.outputs.version) && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis' }}
     needs: [source-guard, candidate, windows-runtime-build, windows-sdk-sign]
     runs-on: windows-latest
     timeout-minutes: 20
@@ -1334,6 +968,8 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
         with:
           python-version: '3.12'
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
       - if: needs.windows-runtime-build.result == 'success'
         name: consume exact windows-runtime-raw producer bytes
         env:
@@ -1380,8 +1016,8 @@ jobs:
           path: signed/
           if-no-files-found: error
   windows:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (!cancelled() && needs.python.result == 'success' && (inputs.producer_mode == 'train' && needs.windows-runtime-sign.result == 'success') && inputs.app_delivery_only != 'comfyui' && (!inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (!inputs.signing_probe_only && (inputs.app_producer_only == 'none' || inputs.app_producer_only == '')))))) }}
-    needs: [source-guard, candidate, windows-build, windows-pe-sign, windows-runtime-build, windows-runtime-sign, python]
+    if: ${{ needs.source-guard.result == 'success' && !cancelled() && needs.python.result == 'success' && inputs.producer_mode == 'train' && needs.windows-runtime-sign.result == 'success' && needs.installer-prior-input.result == 'success' && inputs.producer_mode != 'train-graph' && !inputs.signing_probe_only }}
+    needs: [source-guard, candidate, windows-build, windows-pe-sign, windows-runtime-build, windows-runtime-sign, python, installer-prior-input]
     runs-on: windows-latest
     permissions:
       contents: read
@@ -1399,6 +1035,8 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
         with:
           python-version: '3.12'
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
       - name: consume exact windows-pe-signed producer bytes
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1480,11 +1118,40 @@ jobs:
       # from the published module versions installed above rather than from
       # checkouts, and a row with no source here is named and gated out, the way
       # posix/build.py does it.
+      # The signed Panel carries the predecessor history that the Panel build
+      # derived from this same input, and build.py reads it back. Both
+      # packages therefore take the same ordered predecessor receipts.
+      - name: consume and revalidate immutable installer predecessor input before packaging
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_ARTIFACT_ID: ${{ needs.installer-prior-input.outputs.artifact-id }}
+          INPUT_ARTIFACT_DIGEST: ${{ needs.installer-prior-input.outputs.artifact-digest }}
+          INPUT_ARTIFACT_ATTEMPT: ${{ needs.installer-prior-input.outputs.artifact-attempt }}
+        run: |
+          : > "$RUNNER_TEMP/installer-prior-triples.txt"
+          if [ -f installer-priors.json ]; then
+            python3 windows/windows_signing.py consume \
+              --artifact-id "$INPUT_ARTIFACT_ID" --digest "$INPUT_ARTIFACT_DIGEST" \
+              --name "abstraction-installer-prior-inputs-$INPUT_ARTIFACT_ATTEMPT" \
+              --source "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$INPUT_ARTIFACT_ATTEMPT" \
+              --out "$RUNNER_TEMP/package-input/installer-priors"
+            python3 windows/windows_signing.py check-installer-priors \
+              --prior-descriptor installer-priors.json --root "$RUNNER_TEMP/package-input/installer-priors" \
+              --artifact-attempt "$INPUT_ARTIFACT_ATTEMPT"
+            python3 windows/windows_signing.py extract-installer-priors \
+              --prior-descriptor installer-priors.json --root "$RUNNER_TEMP/package-input/installer-priors" \
+              --out "$RUNNER_TEMP/package-input/installer-prior-members" > "$RUNNER_TEMP/installer-prior-triples.txt"
+          fi
+
       - name: package
         env:
           CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
         run: |
           version=$CANDIDATE_VERSION
+          prior=()
+          while read -r digest product receipt; do
+            prior+=(--installer-prior "$receipt" "$digest" "$product")
+          done < "$RUNNER_TEMP/installer-prior-triples.txt"
 
           mkdir -p dist
           for arch in x64 arm64; do
@@ -1500,7 +1167,7 @@ jobs:
             for pass in a b; do
               python3 windows/build.py --arch "$arch" --version "$version" \
                 --out "pkg-$pass/$arch" --bin "a/$goarch" --license LICENSE --ext "$WIX_UI_EXT" \
-                --src modelhostengine=engine-input "${ipc[@]}" "${proof[@]}"
+                --src modelhostengine=engine-input "${ipc[@]}" "${proof[@]}" "${prior[@]}"
               if [ "$arch" = x64 ] && ! cmp -s ipc-library/abstraction_ipc.dll "pkg-$pass/x64/payload/tools/abstraction_ipc.dll"; then
                 printf 'FAIL  the x64 package did not stage the IPC library that dist/ipc-library.json records\n'
                 exit 1
@@ -1552,7 +1219,7 @@ jobs:
   # install did rather than what the package promised. A manifest is checked by
   # windows/validate.py, before anything is built; nothing below reads one.
   core-bundle-native-build:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (inputs.core_only && !cancelled() && needs.candidate.result == 'success')) }}
+    if: ${{ needs.source-guard.result == 'success' && !cancelled() && inputs.producer_mode != 'train-graph' && !inputs.signing_probe_only && needs.candidate.result == 'success' }}
     needs: [source-guard, candidate]
     runs-on: windows-latest
     permissions:
@@ -1572,6 +1239,8 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
         with:
           python-version: '3.12'
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
       - name: select the existing core-only compiler owner
         run: python3 scripts/train/steps/build_application_msis.py --phase inputs
       - name: compile the source-owned core-only bundle token minter
@@ -1589,7 +1258,7 @@ jobs:
           if-no-files-found: error
 
   core-bundle-native-sign:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (inputs.core_only && !inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (always() && !inputs.signing_probe_only && needs.core-bundle-native-build.result == 'success' && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch' && (inputs.producer_mode == 'train' && github.ref == format('refs/heads/release/{0}', needs.candidate.outputs.version)) && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis')))) }}
+    if: ${{ needs.source-guard.result == 'success' && inputs.producer_mode != 'train-graph' && always() && !inputs.signing_probe_only && needs.core-bundle-native-build.result == 'success' && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch' && inputs.producer_mode == 'train' && github.ref == format('refs/heads/release/{0}', needs.candidate.outputs.version) && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis' }}
     needs: [source-guard, candidate, core-bundle-native-build]
     runs-on: windows-latest
     environment: signing
@@ -1612,6 +1281,8 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
         with:
           python-version: '3.12'
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
       - name: consume exact core-bundle-native-raw producer bytes
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1651,546 +1322,24 @@ jobs:
         id: artifact
         with:
           name: core-bundle-native-signed-${{ github.run_attempt }}
-          path: |
-            app-native/
-            !app-native/native/comfyui/backend-launch-build/
+          path: app-native/
           include-hidden-files: true
-          if-no-files-found: error
-
-  windows-app-native-build:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (!inputs.core_only && !inputs.diagnostic_host_sign_only && (always() && needs.candidate.result == 'success' && inputs.producer_mode == 'train' && !inputs.signing_probe_only && (inputs.app_producer_only == 'none' || inputs.app_producer_only == '') && (needs.candidate.outputs.required-products == '[]' || (needs.javascript.result == 'success' && needs.python.result == 'success' && needs.windows-sdk-sign.result == 'success' && (needs.app_comfyui.result == 'success' || (needs.candidate.outputs.native-comfyui != 'true' && needs.app_comfyui.result == 'skipped'))))))) }}
-    needs: [source-guard, candidate, javascript, python, windows-sdk-sign, app_comfyui]
-    runs-on: windows-latest
-    permissions:
-      contents: read
-      actions: read
-    env:
-      GOTOOLCHAIN: local
-      CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-      CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-    outputs:
-      artifact-attempt: ${{ github.run_attempt }}
-      artifact-id: ${{ steps.artifact.outputs.artifact-id }}
-      artifact-digest: ${{ steps.artifact.outputs.artifact-digest }}
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-        with:
-          ref: ${{ github.sha }}
-      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
-        with:
-          python-version: '3.12'
-      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
-        with:
-          node-version: '22.23.3'
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
-        with:
-          go-version: '1.26.5'
-          cache: false
-      - name: select verified Windows Go SDK and smoke duplex pipes
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          python3 tools/windows_go_sdk.py --cache-dir "$RUNNER_TEMP/windows-go-sdk" --github-env --smoke-dir "$RUNNER_TEMP/windows-go-smoke" > windows-go-sdk-proof.json
-          printf '\n### Verified Windows Go SDK and duplex race smoke\n\n```json\n' >> "$GITHUB_STEP_SUMMARY"
-          cat windows-go-sdk-proof.json >> "$GITHUB_STEP_SUMMARY"
-          printf '\n```\n' >> "$GITHUB_STEP_SUMMARY"
-      - name: preserve Windows Go SDK source identity and smoke
-        if: always() && runner.os == 'Windows'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: windows-go-sdk-${{ github.job }}-${{ github.run_attempt }}
-          path: |
-            windows-go-sdk-proof.json
-            ${{ runner.temp }}/windows-go-smoke/named-pipe-race.log
-            ${{ runner.temp }}/windows-go-smoke/smoke-receipt.json
-          if-no-files-found: error
-      - name: pinned WiX packages
-        run: python3 windows/wix_packages.py --dest wix-packages --env "$GITHUB_ENV"
-      - name: wix
-        run: |
-          dotnet tool install --global wix --version "$WIX_VERSION" --configfile "$WIX_NUGET_CONFIG"
-          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
-      - name: exact pinned Microsoft signature tools
-        run: python3 windows/windows_signing.py prepare-tools --root "$RUNNER_TEMP/signing-tools" --github-env "$GITHUB_ENV"
-      - name: acquire source-bound native producer inputs
-        env:
-          PE_ARTIFACT_ID: ${{ needs.windows-sdk-sign.outputs.artifact-id }}
-          PE_ARTIFACT_DIGEST: ${{ needs.windows-sdk-sign.outputs.artifact-digest }}
-          PE_ARTIFACT_ATTEMPT: ${{ needs.windows-sdk-sign.outputs.artifact-attempt }}
-          COMFY_BACKEND_ARTIFACT_ID: ${{ needs.app_comfyui.outputs.artifact-id }}
-          COMFY_BACKEND_ARTIFACT_DIGEST: ${{ needs.app_comfyui.outputs.artifact-digest }}
-          COMFY_BACKEND_ARTIFACT_ATTEMPT: ${{ needs.app_comfyui.outputs.artifact-attempt }}
-          COMFY_CONTROL_ARTIFACT_ID: ${{ needs.app_comfyui.outputs.control-artifact-id }}
-          COMFY_CONTROL_ARTIFACT_DIGEST: ${{ needs.app_comfyui.outputs.control-artifact-digest }}
-          COMFY_CONTROL_ARTIFACT_ATTEMPT: ${{ needs.app_comfyui.outputs.control-artifact-attempt }}
-        run: python3 scripts/train/steps/build_application_msis.py --phase inputs
-      - name: prepare native outputs through selected MSVC environment
-        shell: cmd
-        run: |
-          call "%OA_APP_VCVARS%"
-          if errorlevel 1 exit /b %errorlevel%
-          python scripts/train/steps/build_application_msis.py --phase prepare-native
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        id: artifact
-        with:
-          name: windows-app-native-raw-${{ github.run_attempt }}
-          path: |
-            app-native/
-            !app-native/sdk-sources/
-            !app-native/native/comfyui/backend-launch-build/
-          include-hidden-files: true
-          if-no-files-found: error
-
-  windows-app-native-sign:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (!inputs.core_only && !inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (always() && !inputs.signing_probe_only && needs.windows-app-native-build.result == 'success' && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch' && (inputs.producer_mode == 'train' && github.ref == format('refs/heads/release/{0}', needs.candidate.outputs.version)) && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis')))) }}
-    needs: [source-guard, candidate, windows-app-native-build]
-    runs-on: windows-latest
-    environment: signing
-    permissions:
-      contents: read
-      actions: read
-    env:
-      CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-      CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
-      GH_TOKEN: ${{ github.token }}
-      OA_CERTUM_SIGNING_ONLY: '1'
-    outputs:
-      desktop-receipt-sha256: ${{ steps.native-signature.outputs.desktop-receipt-sha256 }}
-      desktop-receipt-bytes: ${{ steps.native-signature.outputs.desktop-receipt-bytes }}
-      artifact-attempt: ${{ github.run_attempt }}
-      artifact-id: ${{ steps.artifact.outputs.artifact-id }}
-      artifact-digest: ${{ steps.artifact.outputs.artifact-digest }}
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-        with:
-          ref: ${{ github.sha }}
-      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
-        with:
-          python-version: '3.12'
-      - name: consume exact windows-app-native-raw producer bytes
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_ID: ${{ needs.windows-app-native-build.outputs.artifact-id }}
-          ARTIFACT_DIGEST: ${{ needs.windows-app-native-build.outputs.artifact-digest }}
-          ARTIFACT_ATTEMPT: ${{ needs.windows-app-native-build.outputs.artifact-attempt }}
-        run: |
-          python3 windows/windows_signing.py consume --artifact-id "$ARTIFACT_ID" --digest "$ARTIFACT_DIGEST" \
-            --name "windows-app-native-raw-$ARTIFACT_ATTEMPT" --source "$CANDIDATE_SHA" \
-            --run-id "$GITHUB_RUN_ID" --attempt "$ARTIFACT_ATTEMPT" --out app-native
-      - name: exact pinned Microsoft signature tools
-        run: python3 windows/windows_signing.py prepare-tools --root "$RUNNER_TEMP/signing-tools" --github-env "$GITHUB_ENV"
-      - name: download pinned SimplySign Desktop installer
-        shell: pwsh
-        run: |
-          $policy = Get-Content windows/certum_simplysign.json -Raw | ConvertFrom-Json
-          Invoke-WebRequest -Uri $policy.installer.url -OutFile "$env:RUNNER_TEMP/simplysign.msi"
-      - name: connect exact reviewed signing identity
-        shell: pwsh
-        env:
-          CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
-          CERTUM_OTP_URI: ${{ secrets.CERTUM_OTP_URI }}
-        run: >-
-          ./windows/certum_simplysign.ps1 -Mode Connect
-          -InstallerPath "$env:RUNNER_TEMP/simplysign.msi"
-          -SessionPath "$env:RUNNER_TEMP/signing-session.json"
-      - name: sign only source-selected application native members
-        id: native-signature
-        run: python3 scripts/train/steps/build_application_msis.py --phase sign-native
-      - name: disconnect owned signing session
-        if: always()
-        shell: pwsh
-        run: >-
-          ./windows/certum_simplysign.ps1 -Mode Disconnect
-          -SessionPath "$env:RUNNER_TEMP/signing-session.json"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        id: artifact
-        with:
-          name: windows-app-native-signed-${{ github.run_attempt }}
-          path: |
-            app-native/
-            !app-native/sdk-sources/
-            !app-native/native/comfyui/backend-launch-build/
-          include-hidden-files: true
-          if-no-files-found: error
-
-  windows-app-helpers-build:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && !cancelled() && needs.candidate.result == 'success' && (!inputs.core_only && !inputs.diagnostic_host_sign_only && (needs.windows-app-native-sign.result == 'success' && inputs.producer_mode == 'train' && !inputs.signing_probe_only && (inputs.app_producer_only == 'none' || inputs.app_producer_only == '') && needs.candidate.outputs.required-products != '[]'))) }}
-    needs: [source-guard, candidate, windows-app-native-sign]
-    runs-on: windows-latest
-    permissions:
-      contents: read
-      actions: read
-    env:
-      CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-      CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
-      DESKTOP_SIGNER_ATTEMPT: ${{ needs.windows-app-native-sign.outputs.artifact-attempt }}
-      DESKTOP_SIGNED_RECEIPT_SHA256: ${{ needs.windows-app-native-sign.outputs.desktop-receipt-sha256 }}
-      DESKTOP_SIGNED_RECEIPT_BYTES: ${{ needs.windows-app-native-sign.outputs.desktop-receipt-bytes }}
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      ARTIFACT_ID: ${{ needs.windows-app-native-sign.outputs.artifact-id }}
-      ARTIFACT_DIGEST: ${{ needs.windows-app-native-sign.outputs.artifact-digest }}
-      ARTIFACT_ATTEMPT: ${{ needs.windows-app-native-sign.outputs.artifact-attempt }}
-      ARTIFACT_NAME: windows-app-native-signed-${{ needs.windows-app-native-sign.outputs.artifact-attempt }}
-    outputs:
-      desktop-signer-attempt: ${{ needs.windows-app-native-sign.outputs.artifact-attempt }}
-      desktop-receipt-sha256: ${{ needs.windows-app-native-sign.outputs.desktop-receipt-sha256 }}
-      desktop-receipt-bytes: ${{ needs.windows-app-native-sign.outputs.desktop-receipt-bytes }}
-      artifact-attempt: ${{ github.run_attempt }}
-      artifact-id: ${{ steps.artifact.outputs.artifact-id }}
-      artifact-digest: ${{ steps.artifact.outputs.artifact-digest }}
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-        with:
-          ref: ${{ github.sha }}
-      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
-        with:
-          python-version: '3.12'
-      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
-        with:
-          node-version: '22.23.3'
-      - name: pinned WiX packages
-        run: python3 windows/wix_packages.py --dest wix-packages --env "$GITHUB_ENV"
-      - name: wix
-        run: |
-          dotnet tool install --global wix --version "$WIX_VERSION" --configfile "$WIX_NUGET_CONFIG"
-          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
-      - name: exact pinned Microsoft signature tools
-        run: python3 windows/windows_signing.py prepare-tools --root "$RUNNER_TEMP/signing-tools" --github-env "$GITHUB_ENV"
-      - name: consume authenticated signed Desktop and shared native closure
-        run: |
-          python3 windows/windows_signing.py consume --artifact-id "$ARTIFACT_ID" --digest "$ARTIFACT_DIGEST" \
-            --name "$ARTIFACT_NAME" --source "$CANDIDATE_SHA" --run-id "$GITHUB_RUN_ID" \
-            --attempt "$ARTIFACT_ATTEMPT" --out app-native --receipt app-native/artifact-intake.json
-      - name: select retained compiler environment
-        shell: pwsh
-        run: |
-          $selected = Get-Content app-native/inputs/selected-toolchain.json -Raw | ConvertFrom-Json
-          "OA_APP_VCVARS=$($selected.installation_path)/VC/Auxiliary/Build/vcvars64.bat" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-      - name: compile hash-bound helpers and emit deterministic unsigned uninstaller
-        shell: cmd
-        run: |
-          call "%OA_APP_VCVARS%"
-          if errorlevel 1 exit /b %errorlevel%
-          python scripts/train/steps/build_application_msis.py --phase prepare-helpers
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        id: artifact
-        with:
-          name: windows-app-helpers-raw-${{ github.run_attempt }}
-          path: |
-            app-native/
-            !app-native/artifact-intake.json
-            !app-native/sdk-sources/
-            !app-native/native/comfyui/backend-launch-build/
-          include-hidden-files: true
-          if-no-files-found: error
-
-  windows-app-helpers-sign:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (!inputs.core_only && !inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (always() && !inputs.signing_probe_only && needs.windows-app-helpers-build.result == 'success' && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch' && (inputs.producer_mode == 'train' && github.ref == format('refs/heads/release/{0}', needs.candidate.outputs.version)) && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis')))) }}
-    needs: [source-guard, candidate, windows-app-helpers-build]
-    runs-on: windows-latest
-    environment: signing
-    permissions:
-      contents: read
-      actions: read
-    env:
-      CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-      CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
-      DESKTOP_SIGNER_ATTEMPT: ${{ needs.windows-app-helpers-build.outputs.desktop-signer-attempt }}
-      DESKTOP_SIGNED_RECEIPT_SHA256: ${{ needs.windows-app-helpers-build.outputs.desktop-receipt-sha256 }}
-      DESKTOP_SIGNED_RECEIPT_BYTES: ${{ needs.windows-app-helpers-build.outputs.desktop-receipt-bytes }}
-      GH_TOKEN: ${{ github.token }}
-      OA_CERTUM_SIGNING_ONLY: '1'
-      ARTIFACT_ID: ${{ needs.windows-app-helpers-build.outputs.artifact-id }}
-      ARTIFACT_DIGEST: ${{ needs.windows-app-helpers-build.outputs.artifact-digest }}
-      ARTIFACT_ATTEMPT: ${{ needs.windows-app-helpers-build.outputs.artifact-attempt }}
-      ARTIFACT_NAME: windows-app-helpers-raw-${{ needs.windows-app-helpers-build.outputs.artifact-attempt }}
-    outputs:
-      desktop-signer-attempt: ${{ needs.windows-app-helpers-build.outputs.desktop-signer-attempt }}
-      desktop-receipt-sha256: ${{ needs.windows-app-helpers-build.outputs.desktop-receipt-sha256 }}
-      desktop-receipt-bytes: ${{ needs.windows-app-helpers-build.outputs.desktop-receipt-bytes }}
-      artifact-attempt: ${{ github.run_attempt }}
-      artifact-id: ${{ steps.artifact.outputs.artifact-id }}
-      artifact-digest: ${{ steps.artifact.outputs.artifact-digest }}
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-        with:
-          ref: ${{ github.sha }}
-      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
-        with:
-          python-version: '3.12'
-      - name: consume exact windows-app-helpers-raw producer bytes
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_ID: ${{ needs.windows-app-helpers-build.outputs.artifact-id }}
-          ARTIFACT_DIGEST: ${{ needs.windows-app-helpers-build.outputs.artifact-digest }}
-          ARTIFACT_ATTEMPT: ${{ needs.windows-app-helpers-build.outputs.artifact-attempt }}
-        run: |
-          python3 windows/windows_signing.py consume --artifact-id "$ARTIFACT_ID" --digest "$ARTIFACT_DIGEST" \
-            --name "windows-app-helpers-raw-$ARTIFACT_ATTEMPT" --source "$CANDIDATE_SHA" \
-            --run-id "$GITHUB_RUN_ID" --attempt "$ARTIFACT_ATTEMPT" --out app-native --receipt app-native/artifact-intake.json
-      - name: exact pinned Microsoft signature tools
-        run: python3 windows/windows_signing.py prepare-tools --root "$RUNNER_TEMP/signing-tools" --github-env "$GITHUB_ENV"
-      - name: download pinned SimplySign Desktop installer
-        shell: pwsh
-        run: |
-          $policy = Get-Content windows/certum_simplysign.json -Raw | ConvertFrom-Json
-          Invoke-WebRequest -Uri $policy.installer.url -OutFile "$env:RUNNER_TEMP/simplysign.msi"
-      - name: connect exact reviewed signing identity
-        shell: pwsh
-        env:
-          CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
-          CERTUM_OTP_URI: ${{ secrets.CERTUM_OTP_URI }}
-        run: >-
-          ./windows/certum_simplysign.ps1 -Mode Connect
-          -InstallerPath "$env:RUNNER_TEMP/simplysign.msi"
-          -SessionPath "$env:RUNNER_TEMP/signing-session.json"
-      - name: sign only source-selected application native members
-        run: python3 scripts/train/steps/build_application_msis.py --phase sign-helpers
-      - name: disconnect owned signing session
-        if: always()
-        shell: pwsh
-        run: >-
-          ./windows/certum_simplysign.ps1 -Mode Disconnect
-          -SessionPath "$env:RUNNER_TEMP/signing-session.json"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        id: artifact
-        with:
-          name: windows-app-helpers-signed-${{ github.run_attempt }}
-          path: |
-            app-native/
-            !app-native/artifact-intake.json
-            !app-native/sdk-sources/
-            !app-native/native/comfyui/backend-launch-build/
-          include-hidden-files: true
-          if-no-files-found: error
-
-  windows-app-msi:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (!inputs.core_only && !inputs.diagnostic_host_sign_only && (always() && needs.candidate.result == 'success' && ((needs.app_comfyui.result == 'success' || (needs.candidate.outputs.native-comfyui != 'true' && needs.app_comfyui.result == 'skipped')) || needs.app_comfyui.result == 'skipped') && (inputs.producer_mode != 'train' || needs.candidate.outputs.required-products == '[]' || needs.windows-app-helpers-sign.result == 'success') && inputs.producer_mode != 'train-graph' && (!inputs.signing_probe_only && (inputs.app_producer_only == 'none' || inputs.app_producer_only == ''))))) }}
-    needs: [source-guard, candidate, app_comfyui, windows-app-helpers-sign]
-    runs-on: windows-latest
-    permissions:
-      contents: read
-      actions: read
-    env:
-      CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-      GH_TOKEN: ${{ github.token }}
-      CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
-      ARTIFACT_ID: ${{ needs.windows-app-helpers-sign.outputs.artifact-id }}
-      ARTIFACT_DIGEST: ${{ needs.windows-app-helpers-sign.outputs.artifact-digest }}
-      ARTIFACT_ATTEMPT: ${{ needs.windows-app-helpers-sign.outputs.artifact-attempt }}
-      ARTIFACT_NAME: windows-app-helpers-signed-${{ needs.windows-app-helpers-sign.outputs.artifact-attempt }}
-      DESKTOP_SIGNER_ATTEMPT: ${{ needs.windows-app-helpers-sign.outputs.desktop-signer-attempt }}
-      DESKTOP_SIGNED_RECEIPT_SHA256: ${{ needs.windows-app-helpers-sign.outputs.desktop-receipt-sha256 }}
-      DESKTOP_SIGNED_RECEIPT_BYTES: ${{ needs.windows-app-helpers-sign.outputs.desktop-receipt-bytes }}
-    outputs:
-      desktop-receipt-sha256: ${{ needs.windows-app-helpers-sign.outputs.desktop-receipt-sha256 }}
-      desktop-receipt-bytes: ${{ needs.windows-app-helpers-sign.outputs.desktop-receipt-bytes }}
-      desktop-signer-attempt: ${{ needs.windows-app-helpers-sign.outputs.desktop-signer-attempt }}
-      artifact-attempt: ${{ github.run_attempt }}
-      artifact-id: ${{ steps.artifact.outputs.artifact-id }}
-      artifact-digest: ${{ steps.artifact.outputs.artifact-digest }}
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-        with:
-          ref: ${{ github.sha }}
-      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
-        with:
-          python-version: '3.12'
-      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
-        with:
-          node-version: '22.23.3'
-      - name: pinned WiX packages
-        run: python3 windows/wix_packages.py --dest wix-packages --env "$GITHUB_ENV"
-      - name: wix
-        run: |
-          dotnet tool install --global wix --version "$WIX_VERSION" --configfile "$WIX_NUGET_CONFIG"
-          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
-      - if: inputs.producer_mode != 'train'
-        name: verify optional adopter pairs from this candidate
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          COMFYUI_ARTIFACT: ${{ needs.app_comfyui.outputs.artifact }}
-          COMFYUI_SOURCE_COMMIT: ${{ needs.app_comfyui.outputs.source_commit }}
-          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-        run: |
-          mkdir -p app-inputs dist
-          python3 scripts/train/steps/verify_adopter_pairs.py
-          python3 scripts/app_assets.py stage --roster apps.json \
-            --inputs app-inputs --dist dist --metadata "$RUNNER_TEMP/apps.json" \
-            --outputs app-producer-outputs.json --candidate-source "$CANDIDATE_SHA" \
-            --run-id "$GITHUB_RUN_ID" --predecessors "$APP_PRODUCERS"
-
-      - if: inputs.producer_mode != 'train'
-        name: stage exact app binaries
-        run: |
-          mkdir -p verified-release
-          find dist -maxdepth 1 -name '*.zip' -exec cp {} verified-release/ \;
-      - if: inputs.producer_mode == 'train' && needs.candidate.outputs.required-products != '[]'
-        name: consume exact windows-app-helpers-signed producer bytes
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_ID: ${{ needs.windows-app-helpers-sign.outputs.artifact-id }}
-          ARTIFACT_DIGEST: ${{ needs.windows-app-helpers-sign.outputs.artifact-digest }}
-          ARTIFACT_ATTEMPT: ${{ needs.windows-app-helpers-sign.outputs.artifact-attempt }}
-        run: |
-          python3 windows/windows_signing.py consume --artifact-id "$ARTIFACT_ID" --digest "$ARTIFACT_DIGEST" \
-            --name "windows-app-helpers-signed-$ARTIFACT_ATTEMPT" --source "$CANDIDATE_SHA" \
-            --run-id "$GITHUB_RUN_ID" --attempt "$ARTIFACT_ATTEMPT" --out app-native --receipt app-native/artifact-intake.json
-      - name: exact pinned Microsoft signature tools
-        run: python3 windows/windows_signing.py prepare-tools --root "$RUNNER_TEMP/signing-tools" --github-env "$GITHUB_ENV"
-      - name: application MSIs from exact app producer binaries
-        run: |
-          python3 scripts/train/steps/build_application_msis.py --phase package
-
-      - name: retain complete application MSI provenance and chain metadata
-        run: mv setup app-msi-raw
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        id: artifact
-        with:
-          name: windows-app-msi-raw-${{ github.run_attempt }}
-          path: app-msi-raw/
-          if-no-files-found: error
-
-  windows-app-sign:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && !cancelled() && needs.candidate.result == 'success' && needs.windows-sdk-sign.result == 'success' && needs.windows-app-msi.result == 'success' && (!inputs.core_only && !inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (!inputs.signing_probe_only && (inputs.app_producer_only == 'none' || inputs.app_producer_only == '') && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch' && (inputs.producer_mode == 'train' && github.ref == format('refs/heads/release/{0}', needs.candidate.outputs.version)) && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis')))) }}
-    needs: [source-guard, candidate, windows-sdk-sign, windows-app-msi]
-    runs-on: windows-latest
-    timeout-minutes: 20
-    environment: signing
-    env:
-      OA_CERTUM_SIGNING_ONLY: '1'
-      DESKTOP_SIGNED_RECEIPT_SHA256: ${{ needs.windows-app-msi.outputs.desktop-receipt-sha256 }}
-      DESKTOP_SIGNED_RECEIPT_BYTES: ${{ needs.windows-app-msi.outputs.desktop-receipt-bytes }}
-      DESKTOP_SIGNER_ATTEMPT: ${{ needs.windows-app-msi.outputs.desktop-signer-attempt }}
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      desktop-receipt-sha256: ${{ needs.windows-app-msi.outputs.desktop-receipt-sha256 }}
-      desktop-receipt-bytes: ${{ needs.windows-app-msi.outputs.desktop-receipt-bytes }}
-      desktop-signer-attempt: ${{ needs.windows-app-msi.outputs.desktop-signer-attempt }}
-      artifact-attempt: ${{ github.run_attempt }}
-      app-producer-attempt: ${{ needs.windows-app-msi.outputs.artifact-attempt }}
-      artifact-id: ${{ steps.artifact.outputs.artifact-id }}
-      artifact-digest: ${{ steps.artifact.outputs.artifact-digest }}
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-        with:
-          ref: ${{ github.sha }}
-      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
-        with:
-          python-version: '3.12'
-      - name: consume exact windows-app-msi-raw producer bytes
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_ID: ${{ needs.windows-app-msi.outputs.artifact-id }}
-          ARTIFACT_DIGEST: ${{ needs.windows-app-msi.outputs.artifact-digest }}
-          ARTIFACT_ATTEMPT: ${{ needs.windows-app-msi.outputs.artifact-attempt }}
-          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-        run: |
-          python3 windows/windows_signing.py consume --artifact-id "$ARTIFACT_ID" --digest "$ARTIFACT_DIGEST" \
-            --name "windows-app-msi-raw-$ARTIFACT_ATTEMPT" --source "$CANDIDATE_SHA" \
-            --run-id "$GITHUB_RUN_ID" --attempt "$ARTIFACT_ATTEMPT" --out signed/apps --receipt signed/apps/artifact-intake.json
-      - name: pinned WiX packages
-        run: python3 windows/wix_packages.py --dest wix-packages --env "$GITHUB_ENV"
-      - name: wix
-        run: |
-          dotnet tool install --global wix --version "$WIX_VERSION" --configfile "$WIX_NUGET_CONFIG"
-          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
-      - name: admit exact windows-sdk-signed bytes
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_ID: ${{ needs.windows-sdk-sign.outputs.artifact-id }}
-          ARTIFACT_DIGEST: ${{ needs.windows-sdk-sign.outputs.artifact-digest }}
-          ARTIFACT_ATTEMPT: ${{ needs.windows-sdk-sign.outputs.artifact-attempt }}
-          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-        run: |
-          python3 windows/windows_signing.py consume --artifact-id "$ARTIFACT_ID" --digest "$ARTIFACT_DIGEST" --name "windows-sdk-signed-$ARTIFACT_ATTEMPT" --source "$CANDIDATE_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$ARTIFACT_ATTEMPT" --out signed/canonical
-      - name: exact pinned Microsoft signature tools
-        run: python3 windows/windows_signing.py prepare-tools --root "$RUNNER_TEMP/signing-tools" --github-env "$GITHUB_ENV"
-      - name: download pinned SimplySign Desktop installer
-        shell: pwsh
-        run: |
-          $policy = Get-Content windows/certum_simplysign.json -Raw | ConvertFrom-Json
-          Invoke-WebRequest -Uri $policy.installer.url -OutFile "$env:RUNNER_TEMP/simplysign.msi"
-      - name: connect exact reviewed signing identity
-        shell: pwsh
-        env:
-          CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
-          CERTUM_OTP_URI: ${{ secrets.CERTUM_OTP_URI }}
-        run: >-
-          ./windows/certum_simplysign.ps1 -Mode Connect
-          -InstallerPath "$env:RUNNER_TEMP/simplysign.msi"
-          -SessionPath "$env:RUNNER_TEMP/signing-session.json"
-      - if: inputs.producer_mode == 'train'
-        name: bind actual uploaded application artifact to selected source policy
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
-          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-          APP_INSTALLER_ARTIFACT_ID: ${{ needs.windows-app-msi.outputs.artifact-id }}
-          APP_INSTALLER_ARTIFACT_DIGEST: ${{ needs.windows-app-msi.outputs.artifact-digest }}
-          APP_INSTALLER_ARTIFACT_ATTEMPT: ${{ needs.windows-app-msi.outputs.artifact-attempt }}
-        run: |
-          python3 scripts/train/steps/build_application_msis.py --phase sign-host
-          python3 scripts/train/steps/build_application_msis.py --phase bind
-      - name: sign MSI containers after payload verification
-        env:
-          PRODUCER_MODE: ${{ inputs.producer_mode }}
-          APP_INSTALLER_ARTIFACT_ATTEMPT: ${{ needs.windows-app-msi.outputs.artifact-attempt }}
-          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-        run: |
-          args=()
-          if [ "$PRODUCER_MODE" = train ]; then
-            args+=(--producer-bindings signed/apps/producer-bindings.json --source "$CANDIDATE_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$APP_INSTALLER_ARTIFACT_ATTEMPT")
-          fi
-          python3 windows/windows_signing.py sign-msi --scope apps --policy windows/certum_simplysign.json --signtool "$SIGNTOOL" --root signed --receipt signed/signatures.json "${args[@]}"
-          cp signed/signatures.json signed/app-msi-signatures.json
-      - if: inputs.producer_mode == 'train'
-        name: retain verified application external helper proofs
-        env:
-          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-          APP_INSTALLER_ARTIFACT_ATTEMPT: ${{ needs.windows-app-msi.outputs.artifact-attempt }}
-          CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
-        run: python3 scripts/train/steps/build_application_msis.py --phase seal-native
-      - name: disconnect owned signing session
-        if: always()
-        shell: pwsh
-        run: >-
-          ./windows/certum_simplysign.ps1 -Mode Disconnect
-          -SessionPath "$env:RUNNER_TEMP/signing-session.json"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        id: artifact
-        with:
-          name: windows-app-signed-${{ github.run_attempt }}
-          path: signed/
           if-no-files-found: error
 
   windows-msi-sign:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (!cancelled() && (inputs.app_delivery_only != 'comfyui' && (!inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (!inputs.signing_probe_only && (inputs.app_producer_only == 'none' || inputs.app_producer_only == '') && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch' && (inputs.producer_mode == 'train' && github.ref == format('refs/heads/release/{0}', needs.candidate.outputs.version)) && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis')))) && needs.candidate.result == 'success' && needs.windows-pe-sign.result == 'success' && needs.windows.result == 'success' && (inputs.core_only || (!inputs.core_only && needs.windows-app-sign.result == 'success')))) }}
-    needs: [source-guard, candidate, windows-pe-sign, windows, windows-app-sign]
+    if: ${{ needs.source-guard.result == 'success' && !cancelled() && inputs.producer_mode != 'train-graph' && !inputs.signing_probe_only && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch' && inputs.producer_mode == 'train' && github.ref == format('refs/heads/release/{0}', needs.candidate.outputs.version) && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis' && needs.candidate.result == 'success' && needs.windows-pe-sign.result == 'success' && needs.windows.result == 'success' }}
+    needs: [source-guard, candidate, windows-pe-sign, windows]
     runs-on: windows-latest
     timeout-minutes: 20
     environment: signing
     env:
       OA_CERTUM_SIGNING_ONLY: '1'
-      DESKTOP_SIGNED_RECEIPT_SHA256: ${{ needs.windows-app-sign.outputs.desktop-receipt-sha256 }}
-      DESKTOP_SIGNED_RECEIPT_BYTES: ${{ needs.windows-app-sign.outputs.desktop-receipt-bytes }}
-      DESKTOP_SIGNER_ATTEMPT: ${{ needs.windows-app-sign.outputs.desktop-signer-attempt }}
     permissions:
       contents: read
       actions: read
     outputs:
-      desktop-receipt-sha256: ${{ needs.windows-app-sign.outputs.desktop-receipt-sha256 }}
-      desktop-receipt-bytes: ${{ needs.windows-app-sign.outputs.desktop-receipt-bytes }}
-      desktop-signer-attempt: ${{ needs.windows-app-sign.outputs.desktop-signer-attempt }}
       artifact-attempt: ${{ github.run_attempt }}
       package-artifact: abstraction-windows-${{ github.run_attempt }}
-      app-producer-attempt: ${{ inputs.core_only && github.run_attempt || needs.windows-app-sign.outputs.app-producer-attempt }}
       package-artifact-id: ${{ steps.packages.outputs.artifact-id }}
       package-artifact-digest: ${{ steps.packages.outputs.artifact-digest }}
       artifact-id: ${{ steps.artifact.outputs.artifact-id }}
@@ -2202,6 +1351,8 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
         with:
           python-version: '3.12'
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
       - name: consume exact windows-msi-raw producer bytes
         env:
           GH_TOKEN: ${{ github.token }}
@@ -2213,30 +1364,10 @@ jobs:
           python3 windows/windows_signing.py consume --artifact-id "$ARTIFACT_ID" --digest "$ARTIFACT_DIGEST" \
             --name "windows-msi-raw-$ARTIFACT_ATTEMPT" --source "$CANDIDATE_SHA" \
             --run-id "$GITHUB_RUN_ID" --attempt "$ARTIFACT_ATTEMPT" --out signed/core
-      - if: ${{ !inputs.core_only }}
-        name: consume exact windows-app-signed producer bytes
+      - name: write the empty application chain
         env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_ID: ${{ needs.windows-app-sign.outputs.artifact-id }}
-          ARTIFACT_DIGEST: ${{ needs.windows-app-sign.outputs.artifact-digest }}
-          ARTIFACT_ATTEMPT: ${{ needs.windows-app-sign.outputs.artifact-attempt }}
-          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-        run: |
-          python3 windows/windows_signing.py consume --artifact-id "$ARTIFACT_ID" --digest "$ARTIFACT_DIGEST" \
-            --name "windows-app-signed-$ARTIFACT_ATTEMPT" --source "$CANDIDATE_SHA" \
-            --run-id "$GITHUB_RUN_ID" --attempt "$ARTIFACT_ATTEMPT" --out retained-apps --receipt retained-apps/artifact-intake.json
-          cp -R retained-apps/apps signed/apps
-          cp retained-apps/app-chain-context.json signed/app-chain-context.json
-          cp retained-apps/app-msi-signatures.json signed/app-msi-signatures.json
-          if [ -f retained-apps/app-native-signatures.json ]; then
-            cp retained-apps/app-native-signatures.json signed/app-native-signatures.json
-          fi
-      - if: inputs.core_only
-        name: retain the explicit empty application signing context
-        env:
-          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
           CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
-        run: python3 scripts/train/steps/build_application_msis.py --phase core-context
+        run: python3 scripts/train/steps/build_application_msis.py --phase core-chain
       - name: pinned WiX packages
         run: python3 windows/wix_packages.py --dest wix-packages --env "$GITHUB_ENV"
       - name: wix
@@ -2270,22 +1401,8 @@ jobs:
           -SessionPath "$env:RUNNER_TEMP/signing-session.json"
       - name: sign MSI containers after payload verification
         env:
-          PRODUCER_MODE: ${{ inputs.producer_mode }}
-          APP_INSTALLER_ARTIFACT_ATTEMPT: ${{ inputs.core_only && github.run_attempt || needs.windows-app-sign.outputs.app-producer-attempt }}
-          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
         run: |
-          args=()
-          if [ "$PRODUCER_MODE" = train ] && [ "$CORE_ONLY" != true ]; then
-            args+=(--producer-bindings signed/apps/producer-bindings.json --source "$CANDIDATE_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$APP_INSTALLER_ARTIFACT_ATTEMPT")
-          fi
-          python3 windows/windows_signing.py sign-msi --scope core --retained-signatures signed/app-msi-signatures.json --policy windows/certum_simplysign.json --signtool "$SIGNTOOL" --root signed --receipt signed/signatures.json --native-roster pypi.tsv "${args[@]}"
-      - if: inputs.producer_mode == 'train' && !inputs.core_only
-        name: retain verified application external helper proofs
-        env:
-          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-          APP_INSTALLER_ARTIFACT_ATTEMPT: ${{ inputs.core_only && github.run_attempt || needs.windows-app-sign.outputs.app-producer-attempt }}
-          CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
-        run: python3 scripts/train/steps/build_application_msis.py --phase seal-native
+          python3 windows/windows_signing.py sign-msi --policy windows/certum_simplysign.json --signtool "$SIGNTOOL" --root signed --receipt signed/signatures.json --native-roster pypi.tsv
       - name: checksum final signed core packages
         env:
           PRODUCER_MODE: ${{ inputs.producer_mode }}
@@ -2296,7 +1413,6 @@ jobs:
           cp signed/signatures.json packages/windows-signatures.json
           if [ "$PRODUCER_MODE" = train ]; then
             cp signed/apps/chain.json packages/windows-installer-chain.json
-            cp signed/app-chain-context.json packages/windows-app-chain-context.json
           fi
           (cd packages && sha256sum ./*.msi | sed 's#\./##' > SHA256SUMS.windows)
       - name: disconnect owned signing session
@@ -2318,7 +1434,7 @@ jobs:
           path: packages/
           if-no-files-found: error
   verify:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && !cancelled() && needs.candidate.result == 'success' && needs.windows-msi-sign.result == 'success' && needs.windows-pe-sign.result == 'success' && needs.javascript.result == 'success' && needs.python.result == 'success' && (inputs.app_delivery_only != 'comfyui' && (!inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (!inputs.signing_probe_only && (inputs.app_producer_only == 'none' || inputs.app_producer_only == '')))))) }}
+    if: ${{ needs.source-guard.result == 'success' && !cancelled() && needs.candidate.result == 'success' && needs.windows-msi-sign.result == 'success' && needs.windows-pe-sign.result == 'success' && needs.javascript.result == 'success' && needs.python.result == 'success' && inputs.producer_mode != 'train-graph' && !inputs.signing_probe_only }}
     needs: [source-guard, candidate, windows-msi-sign, windows-pe-sign, javascript, python]
     runs-on: windows-latest
     permissions:
@@ -2337,6 +1453,8 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           ref: ${{ github.sha }}
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
       - name: admit exact windows-pe-signed bytes
         env:
           GH_TOKEN: ${{ github.token }}
@@ -2393,6 +1511,8 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: user-fixture
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py user-fixture
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.26.5'
@@ -2699,6 +1819,8 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: session-fixture
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py session-fixture
 
       - name: machine forced failed upgrade rolls back to the predecessor
         id: machine-failed-upgrade
@@ -2996,7 +2118,7 @@ jobs:
           if-no-files-found: ignore
 
   linux:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (inputs.app_delivery_only != 'comfyui' && (!inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (!inputs.signing_probe_only && (inputs.app_producer_only == 'none' || inputs.app_producer_only == '')))))) }}
+    if: ${{ needs.source-guard.result == 'success' && inputs.producer_mode != 'train-graph' && !inputs.signing_probe_only }}
     needs: [source-guard, candidate]
     outputs:
       artifact-attempt: ${{ github.run_attempt }}
@@ -3011,6 +2133,8 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           ref: ${{ github.sha }}
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
 
       - name: name this attempt's package artifact
         id: artifact-names
@@ -3065,13 +2189,14 @@ jobs:
           GOOS: linux
           GOFLAGS: -trimpath
         run: |
+          packages=$(python3 scripts/release_facts.py --linux-packages "$CANDIDATE_VERSION")
           python3 scripts/release_tsv_rows.py tools.tsv --platform linux --output tools.rows
           root=$PWD
-          for arch in amd64 arm64; do
+          while read -r arch archive; do
             while IFS= read -r -d '' path && IFS= read -r -d '' module &&
                   IFS= read -r -d '' package && IFS= read -r -d '' feature &&
                   IFS= read -r -d '' subsystem; do
-              if [ "$subsystem" = windows ]; then
+              if [ "$subsystem" = windows ] && { [ "$path" != 'Abstraction Panel.exe' ] || [[ "$archive" != openabstractions-* ]]; }; then
                 printf 'note  %s is a windows-subsystem image and is not in a Linux package\n' "$path"
                 continue
               fi
@@ -3096,7 +2221,7 @@ jobs:
               done
               printf 'built %s %s from %s\n' "$arch" "${path%.exe}" "$target"
             done < tools.rows
-          done
+          done <<< "$packages"
 
       - name: reproducible
         run: |
@@ -3126,21 +2251,39 @@ jobs:
           CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
         run: |
           version=$CANDIDATE_VERSION
+          packages=$(python3 scripts/release_facts.py --linux-packages "$version")
           mkdir -p dist
-          for arch in amd64 arm64; do
+          # The Panel's hicolor icons come from the published Panel module,
+          # under their source names because every size installs as one name.
+          while read -r arch archive; do
+            if [[ "$archive" = openabstractions-* ]]; then
+              panel_module=$(awk -F '\t' '$1 == "Abstraction Panel.exe" {print $2}' tools.tsv)
+              module_dir=$(go mod download -json "$panel_module" |
+                python3 -c 'import json,sys; print(json.load(sys.stdin)["Dir"])')
+              for size in 48 128 256 512; do
+                cp "$module_dir/icon/mark-$size.png" "a/$arch/"
+              done
+            fi
             python3 posix/build.py --platform linux --arch "$arch" --version "$version" \
               --out dist --bin "a/$arch" --license LICENSE
-          done
+            [ -f "dist/$archive" ] || { printf 'FAIL  %s was not built\n' "$archive"; exit 1; }
+          done <<< "$packages"
           ls -l dist
 
       - name: digests
         run: |
-          n=$(ls dist/*.tar.gz | wc -l)
-          if [ "$n" -lt 2 ]; then
-            printf 'FAIL  packages â€” %s inputs, and this rule cannot fail on fewer than 2\n' "$n"
+          packages=$(python3 scripts/release_facts.py --linux-packages "$CANDIDATE_VERSION")
+          cd dist
+          shopt -s nullglob
+          actual=(*.tar.gz)
+          expected=()
+          while read -r arch archive; do expected+=("$archive"); done <<< "$packages"
+          if [ "${#actual[@]}" != "${#expected[@]}" ]; then
+            printf 'FAIL  Linux archive count differs from the selected release roster\n'
             exit 1
           fi
-          (cd dist && sha256sum ./*.tar.gz | sed 's#\./##' | tee SHA256SUMS.linux)
+          sha256sum -- "${expected[@]}" > SHA256SUMS.linux
+          cat SHA256SUMS.linux
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         id: packages
@@ -3150,10 +2293,14 @@ jobs:
           if-no-files-found: error
 
   linux-verify:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (inputs.app_delivery_only != 'comfyui' && (!inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (!inputs.signing_probe_only && (inputs.app_producer_only == 'none' || inputs.app_producer_only == '')))))) }}
+    if: ${{ needs.source-guard.result == 'success' && inputs.producer_mode != 'train-graph' && !inputs.signing_probe_only }}
     needs: [source-guard, candidate, linux]
     env:
       CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
+      PACKAGE_ARTIFACT: ${{ needs.linux.outputs.package-artifact }}
+      ARTIFACT_ID: ${{ needs.linux.outputs.package-artifact-id }}
+      ARTIFACT_DIGEST: ${{ needs.linux.outputs.package-artifact-digest }}
+      ARTIFACT_ATTEMPT: ${{ needs.linux.outputs.artifact-attempt }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -3162,50 +2309,70 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           ref: ${{ github.sha }}
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
       - name: fetch the package
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PACKAGE_ARTIFACT: ${{ needs.linux.outputs.package-artifact }}
-          ARTIFACT_ID: ${{ needs.linux.outputs.package-artifact-id }}
-          ARTIFACT_DIGEST: ${{ needs.linux.outputs.package-artifact-digest }}
-          ARTIFACT_ATTEMPT: ${{ needs.linux.outputs.artifact-attempt }}
           CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
         run: |
           python3 windows/windows_signing.py consume --artifact-id "$ARTIFACT_ID" --digest "$ARTIFACT_DIGEST" \
             --name "$PACKAGE_ARTIFACT" --source "$CANDIDATE_SHA" --run-id "$GITHUB_RUN_ID" \
-            --attempt "$ARTIFACT_ATTEMPT" --out pkg
+            --attempt "$ARTIFACT_ATTEMPT" --out pkg --receipt pkg/artifact-intake.json
+
+      - name: begin disposable lifecycle evidence
+        run: printf '%s\n' '{"installed_lifecycle":"pending"}' > pkg/package-verification.json
 
       - name: the checksum file is true
-        run: (cd pkg && sha256sum -c SHA256SUMS.linux)
+        run: |
+          exec > pkg/linux-package-smoke.log 2>&1
+          (cd pkg && sha256sum -c SHA256SUMS.linux)
 
       # A hosted runner has no systemd user manager, so install.sh takes its
       # documented other path and says so. That is the half a person without
       # systemd gets, and it is the half this job can prove.
       - name: install
         run: |
-          tar xzf pkg/*-linux-amd64.tar.gz -C /tmp
-          d=$(find /tmp -maxdepth 1 -type d -name 'abstraction-*-linux-amd64')
-          "$d/install.sh"
+          exec >> pkg/linux-package-smoke.log 2>&1
+          package_binding=$(python3 scripts/train/steps/run_linux_installed_lifecycle.py --before-extraction)
+          read -r package_name package_sha256 package_bytes <<< "$package_binding"
+          tar xzf "pkg/$package_name" -C /tmp
+          "/tmp/${package_name%.tar.gz}/install.sh"
+          case "$package_name" in
+            openabstractions-*) share=openabstractions ;;
+            *) share=abstraction ;;
+          esac
+          printf 'LINUX_INSTALLED_SHARE=%s\n' "$share" >> "$GITHUB_ENV"
 
       - name: what it installed
         run: |
+          exec >> pkg/linux-package-smoke.log 2>&1
+          share="$HOME/.local/share/$LINUX_INSTALLED_SHARE"
           [ -x "$HOME/.local/bin/openabstractions" ] || { printf 'FAIL  openabstractions was not installed\n'; exit 1; }
           for f in jobd dl jobctl; do
             [ -e "$HOME/.local/bin/$f" ] && { printf 'FAIL  %s was removed in 0.2.0 and was installed\n' "$f"; exit 1; }
           done
-          [ -f "$HOME/.local/share/abstraction/MANIFEST" ] || { printf 'FAIL  no MANIFEST, so uninstall.sh cannot know what to remove\n'; exit 1; }
-          [ -x "$HOME/.local/share/abstraction/uninstall.sh" ] || { printf 'FAIL  no uninstall.sh\n'; exit 1; }
-          [ -f "$HOME/.local/share/abstraction/LICENSE" ] || { printf 'FAIL  no LICENSE in the package\n'; exit 1; }
+          [ -f "$share/MANIFEST" ] || { printf 'FAIL  no MANIFEST, so uninstall.sh cannot know what to remove\n'; exit 1; }
+          [ -x "$share/uninstall.sh" ] || { printf 'FAIL  no uninstall.sh\n'; exit 1; }
+          [ -f "$share/LICENSE" ] || { printf 'FAIL  no LICENSE in the package\n'; exit 1; }
+          if [ "$LINUX_INSTALLED_SHARE" = openabstractions ]; then
+            [ -x "$HOME/.local/bin/Abstraction Panel" ]
+            [ -f "$HOME/.local/share/applications/com.openabstractions.Panel.desktop" ]
+          fi
           printf 'ok    openabstractions, a MANIFEST, an uninstaller and a licence\n'
-          cat "$HOME/.local/share/abstraction/MANIFEST"
+          cat "$share/MANIFEST"
 
       - name: uninstall
         run: |
-          "$HOME/.local/share/abstraction/uninstall.sh"
+          exec >> pkg/linux-package-smoke.log 2>&1
+          share="$HOME/.local/share/$LINUX_INSTALLED_SHARE"
+          "$share/uninstall.sh"
           left=0
           [ -e "$HOME/.local/bin/openabstractions" ] && { printf 'FAIL  openabstractions survived uninstall\n'; left=1; }
-          [ -e "$HOME/.local/share/abstraction" ] && { printf 'FAIL  the share directory survived uninstall\n'; ls -la "$HOME/.local/share/abstraction"; left=1; }
+          [ -e "$share" ] && { printf 'FAIL  the share directory survived uninstall\n'; ls -la "$share"; left=1; }
+          [ -e "$HOME/.local/bin/Abstraction Panel" ] && { printf 'FAIL  the Panel program survived uninstall\n'; left=1; }
+          [ -e "$HOME/.local/share/applications/com.openabstractions.Panel.desktop" ] && { printf 'FAIL  the Panel launcher survived uninstall\n'; left=1; }
           [ -e "$HOME/.config/systemd/user/abstraction-runtime.service" ] && { printf 'FAIL  the runtime unit survived uninstall\n'; left=1; }
           [ "$left" = 0 ] || exit 1
           printf 'ok    uninstall reversed it: no program, no unit, no share directory\n'
@@ -3217,14 +2384,19 @@ jobs:
   # defect this whole file exists to prevent. So an unsigned run keeps the
   # package as a workflow artifact and says UNPROVEN in the summary and in the
   # release notes; a signed run attaches it and says which it was.
-      - name: begin disposable lifecycle evidence
-        run: printf '%s\n' '{"installed_lifecycle":"pending"}' > pkg/package-verification.json
-
       - name: Linux disposable-account installed lifecycle
         shell: bash
         run: |
           set -euo pipefail
-          [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] && [ "${RUNNER_OS:-}" = Linux ] || { echo 'Disposable GitHub Linux runner required'; exit 1; }
+          exec > pkg/linux-installed-lifecycle.log 2>&1
+          [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] && [ "${RUNNER_OS:-}" = Linux ] && [ "${RUNNER_ARCH:-}" = X64 ] || { echo 'Disposable GitHub Linux x64 runner required'; exit 1; }
+          package_binding=$(python3 scripts/train/steps/run_linux_installed_lifecycle.py --before-extraction)
+          read -r package_name package_sha256 package_bytes <<< "$package_binding"
+          package="pkg/$package_name"
+          case "$package_name" in
+            openabstractions-*) share=openabstractions ;;
+            *) share=abstraction ;;
+          esac
           account=oa-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}
           case "$account" in oa-ci-[0-9]*-[0-9]*) ;; *) exit 1;; esac
           if getent passwd "$account" >/dev/null; then echo 'Test account already exists'; exit 1; fi
@@ -3233,12 +2405,12 @@ jobs:
           printf '%s %s\n' "$account" "$uid" > "$RUNNER_TEMP/oa-posix-account"
           home=/home/$account
           sudo mkdir "$home/package" "$home/fixtures"
-          sudo tar -xzf "pkg/abstraction-$CANDIDATE_VERSION-linux-amd64.tar.gz" -C "$home/package" --no-same-owner
+          sudo tar -xzf "$package" -C "$home/package" --no-same-owner
           sudo cp -R posix/. "$home/fixtures/"
           sudo chown -R "$account:$account" "$home/package" "$home/fixtures"
           sudo loginctl enable-linger "$account"
           sudo systemctl start "user@$uid.service"
-          user() { sudo -u "$account" env HOME="$home" XDG_CONFIG_HOME="$home/.config" XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@"; }
+          user() { sudo -u "$account" env -i PATH="$home/.local/bin:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 USER="$account" LOGNAME="$account" HOME="$home" XDG_CONFIG_HOME="$home/.config" XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@"; }
           download_installed_fixture() {
             fixture_url="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/posix/README.md"
             fixture_sha256=$(sha256sum posix/README.md)
@@ -3269,7 +2441,7 @@ jobs:
             user sh "$home/fixtures/test_systemd.sh" --run
             user mkdir -p "$home/.abstraction"
             user sh -c 'printf preserved > "$HOME/.abstraction/candidate-data"'
-            user sh "$home/package/abstraction-$CANDIDATE_VERSION-linux-amd64/install.sh"
+            user sh "$home/package/${package_name%.tar.gz}/install.sh"
             user test -x "$home/.local/bin/openabstractions"
             for program in jobd dl jobctl; do user test ! -e "$home/.local/bin/$program"; done
             user "$home/.local/bin/openabstractions" status --timeout 5s
@@ -3277,13 +2449,13 @@ jobs:
             # fetches and verifies, the command copies the result out, and jobs
             # show observes the same operation.
             download_installed_fixture
-            user sh "$home/.local/share/abstraction/uninstall.sh"
+            user sh "$home/.local/share/$share/uninstall.sh"
             user test ! -e "$home/.local/bin/openabstractions"
             user test ! -e "$home/.config/systemd/user/abstraction-runtime.service"
             [ "$(user cat "$home/.abstraction/candidate-data")" = preserved ]
             echo 'PASS Linux installed runtime readiness, a download through the runtime, native stop/removal and user-data preservation'
-          } 2>&1 | tee pkg/linux-installed-lifecycle.log
-          python3 scripts/train/steps/run_linux_installed_lifecycle.py
+          }
+          python3 scripts/train/steps/run_linux_installed_lifecycle.py "$package_sha256" "$package_bytes"
 
       - name: capture disposable Linux runtime diagnostics
         if: always()
@@ -3354,10 +2526,11 @@ jobs:
           path: |
             pkg/*.log
             pkg/package-verification.json
+            pkg/artifact-intake.json
           if-no-files-found: warn
 
   macos:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (inputs.app_delivery_only != 'comfyui' && (!inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (!inputs.signing_probe_only && (inputs.app_producer_only == 'none' || inputs.app_producer_only == '')))))) }}
+    if: ${{ needs.source-guard.result == 'success' && inputs.producer_mode != 'train-graph' && !inputs.signing_probe_only }}
     needs: [source-guard, candidate]
     env:
       CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
@@ -3371,6 +2544,8 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           ref: ${{ github.sha }}
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
 
       # This image carries no Go, and `go version` belongs in the state line, so
       # Go is installed before the first number rather than the state line
@@ -3547,6 +2722,7 @@ jobs:
             git -C "native-sources/$name" checkout --quiet "$commit"
             [ "$(git -C "native-sources/$name" rev-parse HEAD)" = "$commit" ] || exit 1
           done < native-pypi.rows
+          python3 scripts/remove_adopters.py native-sources/*
           panel_module=$(awk -F '\t' '$1 == "Abstraction Panel.exe" {print $2}' tools.tsv)
           case "$panel_module" in
             github.com/openabstractions/abstractions/monitor@v*) ;;
@@ -3805,7 +2981,7 @@ jobs:
   # consent; the tarballs are retained as artifacts beside the installers for
   # that decision.
   javascript:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (!inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (!inputs.signing_probe_only && (inputs.app_producer_only == 'none' || inputs.app_producer_only == ''))))) }}
+    if: ${{ needs.source-guard.result == 'success' && inputs.producer_mode != 'train-graph' && !inputs.signing_probe_only }}
     name: javascript (${{ matrix.id }})
     needs: [source-guard, candidate, windows-sdk-sign]
     env:
@@ -3831,6 +3007,8 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           ref: ${{ github.sha }}
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
 
       - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
         with:
@@ -3858,8 +3036,9 @@ jobs:
               exit 1
             fi
             name=${repository#*/}
-            [ -d "sources/$name" ] || git clone --quiet "https://github.com/$repository.git" "sources/$name"
-            git -C "sources/$name" checkout --quiet "$commit"
+            # The shared SDK tarballs carry the selected source bytes on every runner.
+            [ -d "sources/$name" ] || git -c core.autocrlf=false -c core.eol=lf clone --quiet "https://github.com/$repository.git" "sources/$name"
+            git -C "sources/$name" -c core.autocrlf=false -c core.eol=lf checkout --quiet "$commit"
             head=$(git -C "sources/$name" rev-parse HEAD)
             if [ "$head" != "$commit" ]; then
               printf 'FAIL  %s checked out %s, not %s\n' "$repository" "$head" "$commit"
@@ -3871,6 +3050,7 @@ jobs:
             fi
             printf 'ok    %s from %s %s\n' "$package" "$repository" "$commit"
           done < npm.rows
+          python3 scripts/remove_adopters.py sources/*
 
       # Exact Node-API header tarball and, on Windows, the matching official
       # Node runtime ZIP and its separately published same-version win-x64
@@ -3881,7 +3061,7 @@ jobs:
           test "$(node --version)" = v22.23.3 || { printf 'FAIL  Node build version changed\n'; exit 1; }
           options=()
           if [ "$RUNNER_OS" = Windows ]; then options=(--windows); fi
-          python3 sources/abstractions/adopters/opencode/node_build_inputs.py \
+          python3 scripts/node_build_inputs.py \
             --output-root build/node-inputs "${options[@]}"
           printf 'NODE_INCLUDE_DIR=%s\n' "$PWD/build/node-inputs/node-api-headers/include" >> "$GITHUB_ENV"
           if [ "$RUNNER_OS" = Windows ]; then
@@ -4031,49 +3211,6 @@ jobs:
           cp signed/native/build-inputs/node-api-headers-1.9.0.tgz signed/native/build-inputs/node-v22.23.3-win-x64.zip \
             signed/native/build-inputs/node-v22.23.3-win-x64.lib signed/native/build-inputs/receipt.json build/node-inputs/
 
-      # One script for this job and for a workstation, because two assemblers
-      # cannot be kept agreeing about what a package contains. It refuses a
-      # tarball that misses a file its own package.json names.
-      - name: prepare the locked OpenCode dependency cache
-        run: |
-          python3 -B -c '
-          from pathlib import Path
-          import runpy
-          import sys
-
-          root = Path.cwd()
-          sys.path.insert(0, str(root / "scripts"))
-          from npm_packages import read_package
-          from release_tsv_rows import rows
-
-          packages = {
-              name: root / "sources" / repo.split("/")[-1] / directory
-              for name, repo, _, directory in rows((root / "npm.tsv").read_text(encoding="utf-8"), "npm.tsv")
-          }
-          adopter = "@openabstractions/opencode"
-          pending = [adopter]
-          linked = {}
-          while pending:
-              name = pending.pop()
-              if name in linked:
-                  continue
-              source = packages[name]
-              manifest = read_package(source)
-              if manifest["name"] != name:
-                  raise ValueError("JavaScript source package differs from its pinned row: " + name)
-              linked[name] = source
-              required = set(manifest.get("dependencies", {}))
-              peer_metadata = manifest.get("peerDependenciesMeta", {})
-              required.update(peer for peer in manifest.get("peerDependencies", {})
-                              if not peer_metadata.get(peer, {}).get("optional"))
-              pending.extend(sorted(dep for dep in required if dep.startswith("@openabstractions/")))
-          opencode = linked.pop(adopter)
-          owner = runpy.run_path(str(opencode / "test/run_node_tests.py"))
-          owner["prepare_dependency_cache"](
-              opencode, root, root / "build/opencode-dependencies",
-              linked=tuple(linked[name] for name in sorted(linked)))
-          '
-
       - name: retain the native Darwin Node bin path
         if: matrix.id == 'darwin'
         run: |
@@ -4130,8 +3267,7 @@ jobs:
               --job sources/abstraction-job/javascript \
               --model sources/abstraction-model/javascript \
               --resource sources/abstraction-resource/javascript \
-              --opencode sources/abstractions/adopters/opencode \
-              --dependency-cache build/opencode-dependencies \
+              --provider-engine sources/abstraction-provider-kit/javascript \
               --license LICENSE
           done
           if [ "$ARTIFACT" = darwin ]; then
@@ -4185,7 +3321,7 @@ jobs:
   # and consent; the wheels are retained as artifacts beside the installers
   # and the npm tarballs for that decision.
   python:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (!inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (!inputs.signing_probe_only && (inputs.app_producer_only == 'none' || inputs.app_producer_only == '' || inputs.app_producer_only == 'comfyui'))))) }}
+    if: ${{ needs.source-guard.result == 'success' && inputs.producer_mode != 'train-graph' && !inputs.signing_probe_only }}
     name: python (${{ matrix.id }})
     needs: [source-guard, candidate, windows-sdk-sign]
     env:
@@ -4213,6 +3349,8 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           ref: ${{ github.sha }}
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
 
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
@@ -4258,6 +3396,7 @@ jobs:
             fi
             printf 'ok    %s from %s %s\n' "$package" "$repository" "$commit"
           done < pypi.rows
+          python3 scripts/remove_adopters.py sources/*
 
       # Windows consumes the one signed canonical DLL from windows-sdk-sign.
       # Other platforms build their shared library here. The wheel loads only
@@ -4438,163 +3577,17 @@ jobs:
       - name: install the wheel set together and import every codec
         run: python3 scripts/py_codec_imports.py --wheels pypi
 
-      # The Windows adopter producer later consumes this exact retained wheel
-      # set. Derive its source and byte receipt from pypi.tsv and the built
-      # output; a draft-only retry can select the prior successful attempt.
-      - name: record Windows Python wheel inputs
-        if: matrix.id == 'win32-x64'
-        env:
-          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-        run: |
-          python3 scripts/train/steps/record_windows_wheel_inputs.py
-
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: abstraction-pypi-${{ matrix.id }}-${{ github.run_attempt }}
           path: pypi/
           if-no-files-found: error
 
-  # Both jobs are required dependencies even with an empty apps.json. An enabled
-  # row needs a successful same-run app job: strict build or authenticated P consumer.
   # The runner is named here, so the reviewed workflow digest covers it; no
   # repository variable can send the candidate source to another machine.
-  app_comfyui:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (!inputs.core_only && !inputs.diagnostic_host_sign_only && inputs.producer_mode != 'train-graph' && (needs.candidate.outputs.comfyui == 'true' || needs.candidate.outputs.native-comfyui == 'true'))) }}
-    needs: [source-guard, candidate, python]
-    runs-on: windows-latest
-    permissions:
-      contents: read
-      actions: read
-    env:
-      CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-      CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
-      PRODUCER_MODE: ${{ inputs.producer_mode }}
-      INSTALLER_COMFYUI: ${{ needs.candidate.outputs.native-comfyui }}
-    outputs:
-      artifact: ${{ steps.identity.outputs.artifact }}
-      source_commit: ${{ steps.identity.outputs.source_commit }}
-      artifact-attempt: ${{ github.run_attempt }}
-      artifact-id: ${{ steps.artifact.outputs.artifact-id }}
-      artifact-digest: ${{ steps.artifact.outputs.artifact-digest }}
-      control-artifact-id: ${{ steps.control-artifact.outputs.artifact-id }}
-      control-artifact-digest: ${{ steps.control-artifact.outputs.artifact-digest }}
-      control-artifact-attempt: ${{ github.run_attempt }}
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-        with:
-          ref: ${{ github.sha }}
-      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
-        if: (needs.candidate.outputs.comfyui == 'true' || needs.candidate.outputs.native-comfyui == 'true')
-        with:
-          python-version: '3.12'
-      - name: verify and check out exact public app sources
-        if: (needs.candidate.outputs.comfyui == 'true' || needs.candidate.outputs.native-comfyui == 'true') && (inputs.producer_mode != 'train' || needs.candidate.outputs.native-comfyui != 'true')
-        run: |
-          python3 scripts/train/steps/check_out_app_sources.py
-      - name: measure disposable producer volumes and selected work root
-        if: (needs.candidate.outputs.comfyui == 'true' || needs.candidate.outputs.native-comfyui == 'true')
-        shell: pwsh
-        run: |
-          Get-PSDrive -PSProvider FileSystem | Select-Object Name, Root, Free, Used | ConvertTo-Json -Compress
-          Write-Output "ComfyUI work root: $((Resolve-Path -LiteralPath $env:GITHUB_WORKSPACE).Path)"
-      - name: refuse undersized disposable producer before asset downloads
-        if: (needs.candidate.outputs.comfyui == 'true' || needs.candidate.outputs.native-comfyui == 'true') && (needs.candidate.outputs.comfyui-predecessor != 'true' || (inputs.producer_mode == 'train' && needs.candidate.outputs.native-comfyui == 'true'))
-        run: |
-          if [ "$PRODUCER_MODE" = train ] && [ "$INSTALLER_COMFYUI" = true ]; then
-            python3 scripts/train/steps/build_application_msis.py --phase backend-inputs
-            exit 0
-          fi
-          extra=(); if [ "$APP_PRODUCER_ONLY" = "comfyui" ]; then extra=(--producer-only --adopter-commit "$COMFYUI_PRODUCER_ADOPTER_COMMIT"); fi
-          python3 scripts/app_producer_inputs.py preflight --app comfyui "${extra[@]}" --minimum-free-gib 1 \
-            --candidate-source "$CANDIDATE_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
-      - name: select this run's successful Windows Python wheel set
-        if: (needs.candidate.outputs.comfyui == 'true' || needs.candidate.outputs.native-comfyui == 'true') && (needs.candidate.outputs.comfyui-predecessor != 'true' || (inputs.producer_mode == 'train' && needs.candidate.outputs.native-comfyui == 'true'))
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-        run: |
-          python3 scripts/train/steps/select_windows_wheel_set.py
-      - name: fetch this run's successful Windows Python wheel set
-        if: (needs.candidate.outputs.comfyui == 'true' || needs.candidate.outputs.native-comfyui == 'true') && (needs.candidate.outputs.comfyui-predecessor != 'true' || (inputs.producer_mode == 'train' && needs.candidate.outputs.native-comfyui == 'true'))
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          mkdir sdk-wheels
-          gh run download "$GITHUB_RUN_ID" -n "$WHEEL_ARTIFACT" -D sdk-wheels
-      - name: fetch exact source-selected ComfyUI inputs
-        if: (needs.candidate.outputs.comfyui == 'true' || needs.candidate.outputs.native-comfyui == 'true') && needs.candidate.outputs.comfyui-predecessor != 'true' && (inputs.producer_mode != 'train' || needs.candidate.outputs.native-comfyui != 'true')
-        run: |
-          extra=(); if [ "$APP_PRODUCER_ONLY" = "comfyui" ]; then extra=(--producer-only --adopter-commit "$COMFYUI_PRODUCER_ADOPTER_COMMIT"); fi
-          python3 scripts/app_producer_inputs.py download-comfy --app comfyui "${extra[@]}"
-      - name: build exact public integration and source-selected app/backend output
-        if: (needs.candidate.outputs.comfyui == 'true' || needs.candidate.outputs.native-comfyui == 'true') && (needs.candidate.outputs.comfyui-predecessor != 'true' || (inputs.producer_mode == 'train' && needs.candidate.outputs.native-comfyui == 'true'))
-        env:
-          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-          CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
-        run: |
-          python3 scripts/train/steps/build_integration_source_pair.py
-      - name: assemble complete source-bound native control Python
-        id: control
-        if: inputs.producer_mode == 'train' && needs.candidate.outputs.native-comfyui == 'true'
-        run: python3 scripts/train/steps/build_application_msis.py --phase control-inputs
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        id: control-artifact
-        if: steps.control.outputs.selected == 'true'
-        with:
-          name: oa-control-comfyui-${{ github.run_attempt }}
-          path: app-control-output/
-          if-no-files-found: error
-      - name: bind reviewed pair to this producer attempt
-        if: (needs.candidate.outputs.comfyui == 'true' || needs.candidate.outputs.native-comfyui == 'true')
-        id: identity
-        env:
-          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
-          PRODUCER_MODE: ${{ inputs.producer_mode }}
-        run: |
-          if [ "$PRODUCER_MODE" = train ]; then
-            # This job supplies an intermediate backend only. The existing
-            # Windows signing/bind/seal chain owns the final hosted-app pair.
-            python3 scripts/app_producer_inputs.py verify-backend-output --app comfyui \
-              --candidate-source "$CANDIDATE_SHA" --run-id "$GITHUB_RUN_ID" \
-              --run-attempt "$GITHUB_RUN_ATTEMPT"
-            printf 'artifact=oa-backend-comfyui-%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-            printf 'source_commit=63be2f9b82ad0dac88a7ceaa28a9cf3154125a18\n' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          selected=$(python3 -c 'import json,os; print(str("comfyui" in json.loads(os.environ["APP_PRODUCERS"])).lower())')
-          if [ "$selected" = true ]; then
-            python3 scripts/app_assets.py consume --roster apps.json --app comfyui \
-              --directory app-output --candidate-source "$CANDIDATE_SHA" \
-              --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --predecessors "$APP_PRODUCERS"
-          elif [ "$APP_PRODUCER_ONLY" = comfyui ]; then
-            python3 scripts/app_assets.py prepare-first --roster apps.json --app comfyui \
-              --directory app-output --candidate-source "$CANDIDATE_SHA" \
-              --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
-              --candidate-version "$CANDIDATE_VERSION" --upstream-commit 40c4fcdf513a4523e39d54a9d391908af8df8171 \
-              --adopter-commit "$COMFYUI_PRODUCER_ADOPTER_COMMIT"
-          else
-            python3 scripts/app_assets.py prepare --roster apps.json --app comfyui \
-              --directory app-output --candidate-source "$CANDIDATE_SHA" \
-              --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
-          fi
-          printf 'artifact=oa-app-comfyui-%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-          printf 'source_commit=40c4fcdf513a4523e39d54a9d391908af8df8171\n' >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        id: artifact
-        if: (needs.candidate.outputs.comfyui == 'true' || needs.candidate.outputs.native-comfyui == 'true')
-        with:
-          name: ${{ steps.identity.outputs.artifact }}
-          path: app-output/
-          if-no-files-found: error
-
   draft:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && needs.installer-prior-input.result == 'success' && needs.pytorch-input.result == 'success' && ((inputs.core_only && !cancelled() && inputs.producer_mode == 'train' && !inputs.signing_probe_only && !inputs.diagnostic_host_sign_only && inputs.app_producer_only == 'none' && inputs.app_delivery_only == 'none' && needs.candidate.result == 'success' && needs.windows-msi-sign.result == 'success' && needs.verify.result == 'success' && needs.linux.result == 'success' && needs.linux-verify.result == 'success' && needs.macos.result == 'success') || (!inputs.core_only && (inputs.app_delivery_only != 'comfyui' && (!inputs.diagnostic_host_sign_only && (!cancelled() && needs.candidate.result == 'success' && needs.windows-msi-sign.result == 'success' && needs.verify.result == 'success' && needs.linux.result == 'success' && needs.linux-verify.result == 'success' && needs.macos.result == 'success' && (needs.app_comfyui.result == 'success' || (needs.candidate.outputs.native-comfyui != 'true' && needs.app_comfyui.result == 'skipped')) && ((inputs.producer_mode == 'train' && needs.candidate.outputs.native-comfyui == 'true' && needs.windows-app-delivery.result == 'success') || ((inputs.producer_mode != 'train' || needs.candidate.outputs.native-comfyui != 'true') && needs.windows-app-delivery.result == 'skipped')) && inputs.producer_mode != 'train-graph' && (!inputs.signing_probe_only && (inputs.app_producer_only == 'none' || inputs.app_producer_only == '')))))))) }}
-    needs: [source-guard, candidate, windows-msi-sign, verify, linux, linux-verify, macos, app_comfyui, windows-app-delivery, installer-prior-input, pytorch-input]
+    if: ${{ needs.source-guard.result == 'success' && needs.installer-prior-input.result == 'success' && needs.pytorch-input.result == 'success' && !cancelled() && inputs.producer_mode == 'train' && !inputs.signing_probe_only && needs.candidate.result == 'success' && needs.windows-msi-sign.result == 'success' && needs.verify.result == 'success' && needs.linux.result == 'success' && needs.linux-verify.result == 'success' && needs.macos.result == 'success' }}
+    needs: [source-guard, candidate, windows-msi-sign, verify, linux, linux-verify, macos, installer-prior-input, pytorch-input]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -4607,6 +3600,8 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           ref: ${{ github.sha }}
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
 
       # The owner's ruling, VISION.md 2026-09-10: hold the release until the
       # service passes; an explicitly incomplete preview is acceptable and a
@@ -4643,8 +3638,12 @@ jobs:
           WINDOWS_ARTIFACT_DIGEST: ${{ needs.windows-msi-sign.outputs.package-artifact-digest }}
           WINDOWS_ARTIFACT_ATTEMPT: ${{ needs.windows-msi-sign.outputs.artifact-attempt }}
           CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
+          CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
           PRODUCER_MODE: ${{ inputs.producer_mode }}
           LINUX_ARTIFACT: ${{ needs.linux.outputs.package-artifact }}
+          LINUX_ARTIFACT_ID: ${{ needs.linux.outputs.package-artifact-id }}
+          LINUX_ARTIFACT_DIGEST: ${{ needs.linux.outputs.package-artifact-digest }}
+          LINUX_ARTIFACT_ATTEMPT: ${{ needs.linux.outputs.artifact-attempt }}
           MACOS_ARTIFACT: ${{ needs.macos.outputs.package-artifact }}
         run: |
           if [ "$PRODUCER_MODE" = train ]; then
@@ -4654,7 +3653,17 @@ jobs:
           else
             gh run download "$GITHUB_RUN_ID" -n "$WINDOWS_ARTIFACT" -D dist
           fi
-          gh run download "$GITHUB_RUN_ID" -n "$LINUX_ARTIFACT" -D dist
+          python3 windows/windows_signing.py consume --artifact-id "$LINUX_ARTIFACT_ID" --digest "$LINUX_ARTIFACT_DIGEST" \
+            --name "$LINUX_ARTIFACT" --source "$CANDIDATE_SHA" --run-id "$GITHUB_RUN_ID" \
+            --attempt "$LINUX_ARTIFACT_ATTEMPT" --out linux-release-input --receipt linux-release-input/artifact-intake.json
+          # A release that defers Linux checks the Linux artifact and leaves it out.
+          if [ "$(python3 scripts/release_facts.py --linux-deferred "$CANDIDATE_VERSION")" = false ]; then
+            packages=$(python3 scripts/release_facts.py --linux-packages "$CANDIDATE_VERSION")
+            while read -r arch archive; do
+              cp "linux-release-input/$archive" dist/
+            done <<< "$packages"
+            cp linux-release-input/SHA256SUMS.linux dist/
+          fi
           if [ "$MACOS_STATE" = signed ]; then
             gh run download "$GITHUB_RUN_ID" -n "$MACOS_ARTIFACT" -D dist
           fi
@@ -4669,37 +3678,6 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           python3 scripts/train/steps/check_ipc_library_receipt.py
-
-      # Producer outputs come from successful required jobs, not downloaded
-      # producer JSON. A draft-only retry may consume a prior successful app
-      # attempt in this same run; the sidecar names that attempt exactly.
-      - name: verify optional adopter pairs from this candidate
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          COMFYUI_ARTIFACT: ${{ inputs.producer_mode != 'train' && needs.app_comfyui.outputs.artifact || needs.windows-app-delivery.outputs.comfyui-artifact }}
-          COMFYUI_SOURCE_COMMIT: ${{ inputs.producer_mode != 'train' && needs.app_comfyui.outputs.source_commit || needs.windows-app-delivery.outputs.comfyui-source-commit }}
-          CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
-          CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
-          PRODUCER_MODE: ${{ inputs.producer_mode }}
-          INSTALLER_COMFYUI: ${{ needs.candidate.outputs.native-comfyui }}
-          COMFY_FINAL_ARTIFACT_ID: ${{ needs.windows-app-delivery.outputs.comfyui-artifact-id }}
-          COMFY_FINAL_ARTIFACT_DIGEST: ${{ needs.windows-app-delivery.outputs.comfyui-artifact-digest }}
-          COMFY_FINAL_ARTIFACT_ATTEMPT: ${{ needs.windows-app-delivery.outputs.comfyui-artifact-attempt }}
-        run: |
-          mkdir -p app-inputs dist
-          if [ "$CORE_ONLY" = true ]; then
-            printf '[]\n' > "$RUNNER_TEMP/apps.json"
-            : > dist/SHA256SUMS.apps
-          elif [ "$PRODUCER_MODE" = train ] && [ "$INSTALLER_COMFYUI" = true ]; then
-            python3 scripts/train/steps/build_application_msis.py --phase stage-final
-          else
-            python3 scripts/train/steps/verify_adopter_pairs.py
-            python3 scripts/app_assets.py stage --roster apps.json \
-              --inputs app-inputs --dist dist --metadata "$RUNNER_TEMP/apps.json" \
-              --outputs app-producer-outputs.json --candidate-source "$CANDIDATE_SHA" \
-              --run-id "$GITHUB_RUN_ID" --predecessors "$APP_PRODUCERS"
-          fi
 
       - name: retain the verified app-local VC runtime as a final release asset
         env:
@@ -4737,7 +3715,6 @@ jobs:
           mv dist/windows-signatures.json "$RUNNER_TEMP/windows-signatures.json"
           if [ "$PRODUCER_MODE" = train ]; then
             mv dist/windows-installer-chain.json "$RUNNER_TEMP/windows-installer-chain.json"
-            mv dist/windows-app-chain-context.json "$RUNNER_TEMP/windows-app-chain-context.json"
             mv dist/artifact-intake.json "$RUNNER_TEMP/windows-artifact-intake.json"
           fi
       - name: one checksum file, checked
@@ -4841,7 +3818,6 @@ jobs:
           WINDOWS_ARTIFACT_ID: ${{ needs.windows-msi-sign.outputs.package-artifact-id }}
           WINDOWS_ARTIFACT_DIGEST: ${{ needs.windows-msi-sign.outputs.package-artifact-digest }}
           WINDOWS_ARTIFACT_ATTEMPT: ${{ needs.windows-msi-sign.outputs.artifact-attempt }}
-          APP_PRODUCER_ATTEMPT: ${{ needs.windows-msi-sign.outputs.app-producer-attempt }}
           CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
           RELEASE_VERSION: ${{ inputs.version }}
           PREVIEW: ${{ inputs.preview }}
@@ -4849,8 +3825,13 @@ jobs:
         run: |
           mkdir verified-release
           cp dist/abstraction-x64.msi dist/abstraction-arm64.msi \
-            dist/*-linux-amd64.tar.gz dist/*-linux-arm64.tar.gz \
             dist/SHA256SUMS "$RUNNER_TEMP/NOTES.md" verified-release/
+          if [ "$(python3 scripts/release_facts.py --linux-deferred "$RELEASE_VERSION")" = false ]; then
+            packages=$(python3 scripts/release_facts.py --linux-packages "$RELEASE_VERSION")
+            while read -r arch archive; do
+              cp "dist/$archive" verified-release/
+            done <<< "$packages"
+          fi
           if [ "$MACOS_STATE" = signed ]; then cp dist/*.pkg verified-release/; fi
           python3 scripts/train/steps/assemble_release_artifact.py
           (cd verified-release && sha256sum -c SHA256SUMS)
@@ -4864,14 +3845,13 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # The existing Burn owner pins already signed core/application MSIs. App
-  # assembly occurs before windows-msi-sign; the public verified release binds
-  # the same signed core bytes. A fresh host signs the detached engine and
+  # The existing Burn owner pins the already signed core MSIs. The public
+  # verified release binds the same signed core bytes. A fresh host signs the detached engine and
   # outer Setup after this build, followed by independent Windows verification.
   # Promotion consumes that exact setup-bundle-<attempt> and its final receipt.
   bundle:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (!cancelled() && (inputs.app_delivery_only != 'comfyui' && (!inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (!inputs.signing_probe_only && (inputs.app_producer_only == 'none' || inputs.app_producer_only == ''))))) && needs.candidate.result == 'success' && needs.draft.result == 'success' && needs.windows-msi-sign.result == 'success' && ((inputs.core_only && needs.core-bundle-native-sign.result == 'success') || (!inputs.core_only && needs.windows-app-native-sign.result == 'success')))) }}
-    needs: [source-guard, candidate, draft, windows-msi-sign, windows-app-native-sign, core-bundle-native-sign]
+    if: ${{ needs.source-guard.result == 'success' && !cancelled() && inputs.producer_mode != 'train-graph' && !inputs.signing_probe_only && needs.candidate.result == 'success' && needs.draft.result == 'success' && needs.windows-msi-sign.result == 'success' && needs.core-bundle-native-sign.result == 'success' }}
+    needs: [source-guard, candidate, draft, windows-msi-sign, core-bundle-native-sign]
     runs-on: windows-latest
     permissions:
       contents: read
@@ -4880,12 +3860,9 @@ jobs:
       CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
       CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
       PRODUCER_MODE: ${{ inputs.producer_mode }}
-      APP_CONTEXT_ARTIFACT_ID: ${{ needs.windows-msi-sign.outputs.artifact-id }}
-      APP_CONTEXT_ARTIFACT_DIGEST: ${{ needs.windows-msi-sign.outputs.artifact-digest }}
-      APP_CONTEXT_ARTIFACT_ATTEMPT: ${{ needs.windows-msi-sign.outputs.artifact-attempt }}
-      CORE_NATIVE_ARTIFACT_ID: ${{ inputs.core_only && needs.core-bundle-native-sign.outputs.artifact-id || needs.windows-app-native-sign.outputs.artifact-id }}
-      CORE_NATIVE_ARTIFACT_DIGEST: ${{ inputs.core_only && needs.core-bundle-native-sign.outputs.artifact-digest || needs.windows-app-native-sign.outputs.artifact-digest }}
-      CORE_NATIVE_ARTIFACT_ATTEMPT: ${{ inputs.core_only && needs.core-bundle-native-sign.outputs.artifact-attempt || needs.windows-app-native-sign.outputs.artifact-attempt }}
+      CORE_NATIVE_ARTIFACT_ID: ${{ needs.core-bundle-native-sign.outputs.artifact-id }}
+      CORE_NATIVE_ARTIFACT_DIGEST: ${{ needs.core-bundle-native-sign.outputs.artifact-digest }}
+      CORE_NATIVE_ARTIFACT_ATTEMPT: ${{ needs.core-bundle-native-sign.outputs.artifact-attempt }}
     outputs:
       artifact-attempt: ${{ github.run_attempt }}
       artifact-id: ${{ steps.artifact.outputs.artifact-id }}
@@ -4897,6 +3874,8 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
           python-version: '3.12'
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
 
       - name: consume exact windows-msi-signed producer bytes
         env:
@@ -4935,13 +3914,7 @@ jobs:
         run: python3 windows/windows_signing.py prepare-tools --root "$RUNNER_TEMP/signing-tools" --github-env "$GITHUB_ENV"
       - name: pin the signed MSI chain
         run: |
-          args=()
-          if [ "$PRODUCER_MODE" = train ]; then
-            args+=(--producer-context signed-msis/app-chain-context.json --source "$CANDIDATE_SHA" --run-id "$GITHUB_RUN_ID" --version "$CANDIDATE_VERSION"
-              --artifact-id "$APP_CONTEXT_ARTIFACT_ID" --artifact-name "windows-msi-signed-$APP_CONTEXT_ARTIFACT_ATTEMPT"
-              --artifact-digest "$APP_CONTEXT_ARTIFACT_DIGEST" --artifact-attempt "$APP_CONTEXT_ARTIFACT_ATTEMPT")
-          fi
-          python3 windows/windows_signing.py prepare-chain --root signed-msis --release verified-release --out setup --policy windows/certum_simplysign.json --signtool "$SIGNTOOL" "${args[@]}"
+          python3 windows/windows_signing.py prepare-chain --root signed-msis --release verified-release --out setup --policy windows/certum_simplysign.json --signtool "$SIGNTOOL"
       - name: the bundle
         env:
           GH_TOKEN: ${{ github.token }}
@@ -4949,13 +3922,6 @@ jobs:
           python3 scripts/train/steps/build_application_msis.py --phase bundle
           mkdir setup-dist
           cp setup/bundle/OpenAbstractions-Setup-"$CANDIDATE_VERSION".exe setup/bundle/bundle-receipt.json setup-dist/
-          args=()
-          if [ "$PRODUCER_MODE" = train ]; then
-            args+=(--producer-context signed-msis/app-chain-context.json --source "$CANDIDATE_SHA" --run-id "$GITHUB_RUN_ID" --version "$CANDIDATE_VERSION"
-              --artifact-id "$APP_CONTEXT_ARTIFACT_ID" --artifact-name "windows-msi-signed-$APP_CONTEXT_ARTIFACT_ATTEMPT"
-              --artifact-digest "$APP_CONTEXT_ARTIFACT_DIGEST" --artifact-attempt "$APP_CONTEXT_ARTIFACT_ATTEMPT")
-          fi
-          python3 windows/windows_signing.py copy-chain --root setup --out setup-dist "${args[@]}"
           (cd setup-dist && sha256sum ./*.exe ./*.json $(ls ./*.msi 2>/dev/null) | sed 's#\./##' | tee SHA256SUMS.setup)
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -4965,7 +3931,7 @@ jobs:
           path: setup-dist/
           if-no-files-found: error
   windows-bundle-sign:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && !cancelled() && needs.candidate.result == 'success' && needs.bundle.result == 'success' && needs.windows-msi-sign.result == 'success' && (inputs.app_delivery_only != 'comfyui' && (!inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (!inputs.signing_probe_only && (inputs.app_producer_only == 'none' || inputs.app_producer_only == '') && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch' && (inputs.producer_mode == 'train' && github.ref == format('refs/heads/release/{0}', needs.candidate.outputs.version)) && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis'))))) }}
+    if: ${{ needs.source-guard.result == 'success' && !cancelled() && needs.candidate.result == 'success' && needs.bundle.result == 'success' && needs.windows-msi-sign.result == 'success' && inputs.producer_mode != 'train-graph' && !inputs.signing_probe_only && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch' && inputs.producer_mode == 'train' && github.ref == format('refs/heads/release/{0}', needs.candidate.outputs.version) && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis' }}
     needs: [source-guard, candidate, bundle, windows-msi-sign]
     runs-on: windows-latest
     timeout-minutes: 20
@@ -4975,9 +3941,6 @@ jobs:
       CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
       CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
       PRODUCER_MODE: ${{ inputs.producer_mode }}
-      APP_CONTEXT_ARTIFACT_ID: ${{ needs.bundle.outputs.artifact-id }}
-      APP_CONTEXT_ARTIFACT_DIGEST: ${{ needs.bundle.outputs.artifact-digest }}
-      APP_CONTEXT_ARTIFACT_ATTEMPT: ${{ needs.bundle.outputs.artifact-attempt }}
     permissions:
       contents: read
       actions: read
@@ -4992,6 +3955,8 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
         with:
           python-version: '3.12'
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
       - name: consume exact setup-bundle-raw producer bytes
         env:
           GH_TOKEN: ${{ github.token }}
@@ -5027,13 +3992,7 @@ jobs:
           -SessionPath "$env:RUNNER_TEMP/signing-session.json"
       - name: sign and verify detached engine then attached Setup
         run: |
-          args=()
-          if [ "$PRODUCER_MODE" = train ]; then
-            args+=(--producer-context setup-dist/app-chain-context.json --source "$CANDIDATE_SHA" --run-id "$GITHUB_RUN_ID" --version "$CANDIDATE_VERSION"
-              --artifact-id "$APP_CONTEXT_ARTIFACT_ID" --artifact-name "setup-bundle-raw-$APP_CONTEXT_ARTIFACT_ATTEMPT"
-              --artifact-digest "$APP_CONTEXT_ARTIFACT_DIGEST" --artifact-attempt "$APP_CONTEXT_ARTIFACT_ATTEMPT")
-          fi
-          python3 windows/windows_signing.py sign-bundle --policy windows/certum_simplysign.json --signtool "$SIGNTOOL" --root setup-dist --receipt setup-dist/bundle-receipt.json "${args[@]}"
+          python3 windows/windows_signing.py sign-bundle --policy windows/certum_simplysign.json --signtool "$SIGNTOOL" --root setup-dist --receipt setup-dist/bundle-receipt.json
       - name: disconnect owned signing session
         if: always()
         shell: pwsh
@@ -5050,7 +4009,7 @@ jobs:
           if-no-files-found: error
 
   windows-signing-probe-build:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (inputs.app_delivery_only != 'comfyui' && (!inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (inputs.signing_probe_only))))) }}
+    if: ${{ needs.source-guard.result == 'success' && inputs.producer_mode != 'train-graph' && inputs.signing_probe_only }}
     needs: [source-guard, candidate]
     runs-on: windows-latest
     outputs:
@@ -5064,6 +4023,8 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
         with:
           python-version: '3.12'
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
       - name: pinned WiX packages
         run: python3 windows/wix_packages.py --dest wix-packages --env "$GITHUB_ENV"
       - name: wix
@@ -5080,7 +4041,7 @@ jobs:
           if-no-files-found: error
 
   windows-signing-probe:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && (inputs.app_delivery_only != 'comfyui' && (!inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (inputs.signing_probe_only && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch' && (inputs.producer_mode == 'train' && github.ref == format('refs/heads/release/{0}', needs.candidate.outputs.version)) && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis'))))) }}
+    if: ${{ needs.source-guard.result == 'success' && inputs.producer_mode != 'train-graph' && inputs.signing_probe_only && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch' && inputs.producer_mode == 'train' && github.ref == format('refs/heads/release/{0}', needs.candidate.outputs.version) && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis' }}
     needs: [source-guard, candidate, windows-signing-probe-build]
     runs-on: windows-latest
     timeout-minutes: 20
@@ -5101,6 +4062,8 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
         with:
           python-version: '3.12'
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
       - name: consume exact windows-signing-probe-raw producer bytes
         env:
           GH_TOKEN: ${{ github.token }}
@@ -5148,7 +4111,7 @@ jobs:
           if-no-files-found: error
 
   windows-bundle-verify:
-    if: ${{ !inputs.windows_tail_only && (needs.source-guard.result == 'success' && !cancelled() && needs.candidate.result == 'success' && needs.windows-bundle-sign.result == 'success' && (inputs.app_delivery_only != 'comfyui' && (!inputs.diagnostic_host_sign_only && (inputs.producer_mode != 'train-graph' && (!inputs.signing_probe_only && (inputs.app_producer_only == 'none' || inputs.app_producer_only == '')))))) }}
+    if: ${{ needs.source-guard.result == 'success' && !cancelled() && needs.candidate.result == 'success' && needs.windows-bundle-sign.result == 'success' && inputs.producer_mode != 'train-graph' && !inputs.signing_probe_only }}
     needs: [source-guard, candidate, windows-bundle-sign]
     runs-on: windows-latest
     permissions:
@@ -5158,9 +4121,6 @@ jobs:
       CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
       CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
       PRODUCER_MODE: ${{ inputs.producer_mode }}
-      APP_CONTEXT_ARTIFACT_ID: ${{ needs.windows-bundle-sign.outputs.artifact-id }}
-      APP_CONTEXT_ARTIFACT_DIGEST: ${{ needs.windows-bundle-sign.outputs.artifact-digest }}
-      APP_CONTEXT_ARTIFACT_ATTEMPT: ${{ needs.windows-bundle-sign.outputs.artifact-attempt }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
@@ -5168,6 +4128,8 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
         with:
           python-version: '3.12'
+      - name: remove the adopter directories (acceptance A1)
+        run: python3 scripts/remove_adopters.py .
       - name: admit exact setup-bundle bytes
         env:
           GH_TOKEN: ${{ github.token }}
@@ -5187,15 +4149,9 @@ jobs:
         run: python3 windows/windows_signing.py prepare-tools --root "$RUNNER_TEMP/signing-tools" --github-env "$GITHUB_ENV"
       - name: independent signed Setup engine outer and MSI chain verification
         run: |
-          args=()
-          if [ "$PRODUCER_MODE" = train ]; then
-            args+=(--producer-context setup-dist/app-chain-context.json --source "$CANDIDATE_SHA" --run-id "$GITHUB_RUN_ID" --version "$CANDIDATE_VERSION"
-              --artifact-id "$APP_CONTEXT_ARTIFACT_ID" --artifact-name "setup-bundle-$APP_CONTEXT_ARTIFACT_ATTEMPT"
-              --artifact-digest "$APP_CONTEXT_ARTIFACT_DIGEST" --artifact-attempt "$APP_CONTEXT_ARTIFACT_ATTEMPT")
-          fi
           python3 windows/windows_signing.py verify-bundle --root setup-dist --policy windows/certum_simplysign.json --signtool "$SIGNTOOL" --receipt setup-dist/bundle-receipt.json \
             --installed-inputs setup-installed-inputs.json --setup-fixture test_setup_runtime.ps1 \
-            --source "$CANDIDATE_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --version "$CANDIDATE_VERSION" "${args[@]}"
+            --source "$CANDIDATE_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --version "$CANDIDATE_VERSION"
       - name: exact signed Setup hosted elevated install readiness and removal
         shell: powershell
         timeout-minutes: 25
@@ -5220,608 +4176,3 @@ jobs:
           if-no-files-found: error
           include-hidden-files: true
 
-  windows-tail-build:
-    needs:
-    - source-guard
-    if: ${{ needs.source-guard.result == 'success' && inputs.windows_tail_only && !inputs.windows_tail_bundle_resume && !inputs.windows_tail_sign_resume && inputs.version == 'v0.8.0' && inputs.producer_mode == 'train'
-      && !inputs.core_only && !inputs.signing_probe_only && !inputs.diagnostic_host_sign_only && inputs.app_producer_only == 'none' && inputs.app_delivery_only
-      == 'none' && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release/0.8.0'
-      && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis' }}
-    runs-on: windows-latest
-    timeout-minutes: 90
-    permissions:
-      contents: read
-      actions: read
-    env:
-      RETAINED_SOURCE: 01262f10443507fd14fcc17af0882037c5371caf
-      RETAINED_RUN: '44599443425'
-      CANDIDATE_SHA: ${{ github.sha }}
-      CANDIDATE_VERSION: 0.8.0
-      GH_TOKEN: ${{ github.token }}
-    outputs:
-      artifact-id: ${{ steps.artifact.outputs.artifact-id }}
-      artifact-digest: ${{ steps.artifact.outputs.artifact-digest }}
-      artifact-attempt: ${{ github.run_attempt }}
-    steps:
-    - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-      with:
-        ref: ${{ github.sha }}
-    - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
-      with:
-        python-version: '3.12'
-    - name: record actual assembly and original producer roles
-      shell: bash
-      run: |-
-        printf "Assembly source: %s; assembly run: %s; retained source: %s; retained run: %s; physical producer attempt: 1\n" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$RETAINED_SOURCE" "$RETAINED_RUN" | tee -a "$GITHUB_STEP_SUMMARY"
-        printf "Affected MSI/BA/Setup stages only; skipped original producers are retained evidence, not new executions.\n" >> "$GITHUB_STEP_SUMMARY"
-    - name: receive unchanged signed core and app carrier for BA only
-      if: ${{ inputs.windows_tail_ba_only }}
-      shell: bash
-      run: python3 windows/windows_signing.py consume --artifact-id 14586923496 --digest e4cabf4c7a08d08f8f9fc64796ebc0a8e7b57bc82ad83819f8f0fe18ae4109b6 --name windows-msi-signed-1
-        --source c19193b92579fd218e6b7449aa0a8efc9c046aea --run-id 44642911527 --attempt 1 --out retained-msis --receipt retained-msis/artifact-intake.json
-    - name: consume fixed original signed payload roles
-      if: ${{ !inputs.windows_tail_ba_only }}
-      run: |-
-        python3 windows/windows_signing.py consume --artifact-id "$WINDOWS_RUNTIME_SIGNED_ID" --digest "$WINDOWS_RUNTIME_SIGNED_DIGEST" --name windows-runtime-signed-1 --source "$RETAINED_SOURCE" --run-id "$RETAINED_RUN" --attempt "$WINDOWS_RUNTIME_SIGNED_ATTEMPT" --out signed --receipt signed/artifact-intake.json
-        python3 windows/windows_signing.py consume --artifact-id "$WINDOWS_APP_SIGNED_ID" --digest "$WINDOWS_APP_SIGNED_DIGEST" --name windows-app-signed-1 --source "$RETAINED_SOURCE" --run-id "$RETAINED_RUN" --attempt "$WINDOWS_APP_SIGNED_ATTEMPT" --out retained-apps --receipt retained-apps/artifact-intake.json
-        python3 windows/windows_signing.py consume --artifact-id "$ABSTRACTION_WINDOWS_ID" --digest "$ABSTRACTION_WINDOWS_DIGEST" --name abstraction-windows-1 --source "$RETAINED_SOURCE" --run-id "$RETAINED_RUN" --attempt "$ABSTRACTION_WINDOWS_ATTEMPT" --out original-core --receipt original-core/artifact-intake.json
-      shell: bash
-      env:
-        WINDOWS_RUNTIME_SIGNED_ID: '14572937059'
-        WINDOWS_RUNTIME_SIGNED_DIGEST: fa7b608a7754115a993ef8307d3b2a189e38336ae9f614d71a0589975581adc3
-        WINDOWS_RUNTIME_SIGNED_ATTEMPT: '1'
-        WINDOWS_APP_SIGNED_ID: '14571930972'
-        WINDOWS_APP_SIGNED_DIGEST: f4465373d669e59eac02add3d821ea670b801870ff51f9c4c82094000c67712e
-        WINDOWS_APP_SIGNED_ATTEMPT: '1'
-        ABSTRACTION_WINDOWS_ID: '14574376143'
-        ABSTRACTION_WINDOWS_DIGEST: e2fd7a07b702ff61ee13dc64f96a661c98a5eb4b6a8cd1534ba019a9124e81b4
-        ABSTRACTION_WINDOWS_ATTEMPT: '1'
-    - name: pinned WiX packages
-      if: ${{ !inputs.windows_tail_ba_only }}
-      run: python3 windows/wix_packages.py --dest wix-packages --env "$GITHUB_ENV"
-    - name: wix
-      if: ${{ !inputs.windows_tail_ba_only }}
-      run: |-
-        dotnet tool install --global wix --version "$WIX_VERSION" --configfile "$WIX_NUGET_CONFIG"
-        echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
-    - name: exact pinned Microsoft signature tools
-      if: ${{ !inputs.windows_tail_ba_only }}
-      run: python3 windows/windows_signing.py prepare-tools --root "$RUNNER_TEMP/signing-tools" --github-env "$GITHUB_ENV"
-    - name: verify retained programs with original producer identity
-      if: ${{ !inputs.windows_tail_ba_only }}
-      run: |-
-        cp -r signed/runtime/* .
-        python3 windows/windows_signing.py verify-pe --policy windows/certum_simplysign.json --signtool "$SIGNTOOL" --root signed --payload windows/payload.tsv --receipt pe-verification.json --native-roster pypi.tsv --github-env "$GITHUB_ENV"
-        python3 - <<'PY'
-        import os,json,sys,hashlib,pathlib,shutil,subprocess
-        from pathlib import Path
-        sys.path.insert(0,'windows')
-        import windows_signing as s
-
-        policy=json.loads(Path('windows/certum_simplysign.json').read_bytes())
-        proof=json.loads(Path('pe-verification.json').read_bytes())
-        for arch in ('x64','arm64'):
-         value=dict(proof)
-         value['program_proof']=s.packaging_program_proof(Path('signed').resolve(),arch,Path('windows/certum_simplysign.json').resolve(),os.environ['SIGNTOOL'],proof,
-          tools=Path('tools.tsv'),graph=Path('public-go-graph.json'),archive=Path('public-go-graph.zip'),
-          producer=dict(source=os.environ['RETAINED_SOURCE'],run_id=int(os.environ['RETAINED_RUN']),run_attempt=1))
-         Path('pe-verification-'+arch+'.json').write_text(json.dumps(value))
-        PY
-      shell: bash
-    - name: reuse original signed core engine through existing readback and static pin
-      if: ${{ !inputs.windows_tail_ba_only }}
-      shell: bash
-      run: |-
-        python3 - <<'PY'
-        import sys,os,json,hashlib,shutil,subprocess,importlib.util
-        from pathlib import Path
-        sys.path.insert(0,'windows')
-        import windows_signing as s
-        msi=s.member(Path('original-core'),'abstraction-x64.msi')
-        assert s.setup_file_pin(msi)==dict(name='abstraction-x64.msi',bytes=147587072,sha256='582692f99f46e735470f1a58aa1e03831b4a90743cadeac4f397a8dfe838e2b7')
-        s.verify(msi,json.loads(Path('windows/certum_simplysign.json').read_bytes()),os.environ['SIGNTOOL'])
-        read=Path('original-core-readback').resolve();read.mkdir()
-        subprocess.run(['wix','msi','decompile',str(msi),'-x',str(read/'files'),'-o',str(read/'package.wxs')],check=True)
-        actual,_,_,_=s.msi_member_readback(read)
-        engine=Path('engine-input');engine.mkdir()
-        for identifier,name in [('modelhost.b10825.archive','llama-b10825-oa-win-vulkan-x64.zip'),('modelhost.b10825.receipt','llama-b10825-oa-win-vulkan-x64.receipt.json')]:
-         row=next(x for x in actual['files'] if x['id']==identifier)
-         path=read/'files/File'/identifier
-         assert (path.stat().st_size,hashlib.sha256(path.read_bytes()).hexdigest())==(row['bytes'],row['sha256'])
-         shutil.copyfile(path,engine/name)
-        result=subprocess.run([str(Path('a/amd64/modelhostd.exe').resolve()),'engine','pin','--json'],capture_output=True,timeout=15,check=True)
-        (engine/'pin.json').write_bytes(result.stdout)
-        import modelhost_engine as e
-        e.verify_bundle(engine/e.BUNDLE_NAME,engine/e.RECEIPT_NAME,e.pin(engine/'pin.json'))
-        PY
-    - name: rebuild only both core MSI containers
-      if: ${{ !inputs.windows_tail_ba_only }}
-      run: |-
-        mkdir -p tail/core
-        for arch in x64 arm64; do
-         case $arch in x64) goarch=amd64; native=signed/native; ipc="--src ipclibrary=signed/native" ;; *) goarch=arm64; native=signed/native/arm64; ipc="" ;; esac
-         python3 windows/build.py --arch "$arch" --version 0.8.0 --out "tail/pkg/$arch" --bin "a/$goarch" --license LICENSE --ext "$WIX_UI_EXT" --src modelhostengine=engine-input --src "appmodellibrary=$native" $ipc --producer-receipt "pe-verification-$arch.json" --producer-receipt-sha256 "$(sha256sum "pe-verification-$arch.json" | cut -d ' ' -f1)"
-         cp "tail/pkg/$arch/abstraction-$arch.msi" tail/core/
-        done
-      shell: bash
-    - name: select existing hosted C++ compiler for BA only
-      run: |-
-        $vswhere='C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe'
-        $path=& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-        if($LASTEXITCODE -ne 0 -or @($path).Count -ne 1){throw 'Hosted C++ compiler unavailable'}
-        "OA_TAIL_VCVARS=$path\VC\Auxiliary\Build\vcvars64.bat" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-      shell: pwsh
-    - name: write source-owned BA build invocation
-      run: |-
-        python3 - <<'PY'
-        from pathlib import Path
-        Path('tail-build-ba.py').write_text("import os,json,sys,hashlib,pathlib,shutil,subprocess\nfrom pathlib import Path\nsys.path.insert(0,'windows')\nimport windows_signing as s\nsys.path.insert(0,'scripts/train/steps')\nimport build_application_msis as t\no=t.load_owner('windows/apps/build_bundle.py','tail_bundle_owner')\nbase=Path('retained-msis') if os.environ.get('OA_BA_ONLY')=='true' else Path('retained-apps')\nf=base/'core/abstraction-x64.msi' if os.environ.get('OA_BA_ONLY')=='true' else Path('tail/core/abstraction-x64.msi')\nc=json.loads((base/'apps/chain.json').read_bytes())\nc=o.validate_chain(dict(c,core=dict(file=str(f.resolve()),sha256=hashlib.sha256(f.read_bytes()).hexdigest(),bytes=f.stat().st_size)),base/'apps')\nb=o.burn_chain(c)\nPath('tail').mkdir(exist_ok=True)\nt.prepare_bundle_actions({a['id'] for a in b['apps']},Path('tail'),'cl',catalog_maintenance=len(c['apps'])!=len(b['apps']))\n")
-        PY
-      shell: bash
-    - name: compile fresh BA using new WXS map
-      env:
-        OA_BA_ONLY: ${{ inputs.windows_tail_ba_only }}
-      run: |-
-        call "%OA_TAIL_VCVARS%"
-        if errorlevel 1 exit /b %errorlevel%
-        python tail-build-ba.py
-      shell: cmd
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-      id: artifact
-      with:
-        name: windows-msi-raw-${{ github.run_attempt }}
-        path: |-
-          tail/core/
-          tail/shared-bundle/
-          pe-verification*.json
-        if-no-files-found: error
-  windows-tail-msi-sign:
-    needs:
-    - windows-tail-build
-    if: ${{ inputs.windows_tail_only && !inputs.windows_tail_bundle_resume && !inputs.windows_tail_sign_resume && success() && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch'
-      && github.ref == 'refs/heads/release/0.8.0' && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis' }}
-    runs-on: windows-latest
-    timeout-minutes: 90
-    permissions:
-      contents: read
-      actions: read
-    env:
-      RETAINED_SOURCE: 01262f10443507fd14fcc17af0882037c5371caf
-      RETAINED_RUN: '44599443425'
-      CANDIDATE_SHA: ${{ github.sha }}
-      CANDIDATE_VERSION: 0.8.0
-      GH_TOKEN: ${{ github.token }}
-      OA_CERTUM_SIGNING_ONLY: '1'
-    outputs:
-      artifact-id: ${{ steps.artifact.outputs.artifact-id }}
-      artifact-digest: ${{ steps.artifact.outputs.artifact-digest }}
-      artifact-attempt: ${{ github.run_attempt }}
-    steps:
-    - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-      with:
-        ref: ${{ github.sha }}
-    - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
-      with:
-        python-version: '3.12'
-    - name: receive new windows-msi-raw
-      run: python3 windows/windows_signing.py consume --artifact-id "$ARTIFACT_ID" --digest "$ARTIFACT_DIGEST" --name "windows-msi-raw-$ARTIFACT_ATTEMPT"
-        --source "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$ARTIFACT_ATTEMPT" --out raw --receipt raw/artifact-intake.json
-      shell: bash
-      env:
-        ARTIFACT_ID: ${{ needs.windows-tail-build.outputs.artifact-id }}
-        ARTIFACT_DIGEST: ${{ needs.windows-tail-build.outputs.artifact-digest }}
-        ARTIFACT_ATTEMPT: ${{ needs.windows-tail-build.outputs.artifact-attempt }}
-    - name: retain existing signed MSI bytes and receipts before BA signing
-      if: ${{ inputs.windows_tail_ba_only }}
-      shell: bash
-      run: |-
-        python3 windows/windows_signing.py consume --artifact-id 14586923496 --digest e4cabf4c7a08d08f8f9fc64796ebc0a8e7b57bc82ad83819f8f0fe18ae4109b6 --name windows-msi-signed-1 --source c19193b92579fd218e6b7449aa0a8efc9c046aea --run-id 44642911527 --attempt 1 --out retained-msis --receipt retained-msis/artifact-intake.json
-        python3 - <<'PY'
-        import sys,json,hashlib,shutil
-        from pathlib import Path
-        sys.path.insert(0,'windows')
-        import windows_signing as s
-        policy=Path('windows/certum_simplysign.json').read_bytes()
-        s.verify_receipt(json.loads(Path('retained-msis/signatures.json').read_bytes()),json.loads(policy),
-         Path('retained-msis'),policy_sha256=hashlib.sha256(policy).hexdigest())
-        Path('signed').mkdir()
-        for directory in ('core','apps'):
-         shutil.copytree(Path('retained-msis')/directory,Path('signed')/directory)
-        for name in ('signatures.json','app-chain-context.json'):
-         shutil.copyfile(Path('retained-msis')/name,Path('signed')/name)
-        PY
-    - name: receive original apps and canonical native files
-      if: ${{ !inputs.windows_tail_ba_only }}
-      run: |-
-        python3 windows/windows_signing.py consume --artifact-id "$WINDOWS_APP_SIGNED_ID" --digest "$WINDOWS_APP_SIGNED_DIGEST" --name windows-app-signed-1 --source "$RETAINED_SOURCE" --run-id "$RETAINED_RUN" --attempt "$WINDOWS_APP_SIGNED_ATTEMPT" --out retained-apps --receipt retained-apps/artifact-intake.json
-        python3 windows/windows_signing.py consume --artifact-id "$WINDOWS_PE_SIGNED_ID" --digest "$WINDOWS_PE_SIGNED_DIGEST" --name windows-pe-signed-1 --source "$RETAINED_SOURCE" --run-id "$RETAINED_RUN" --attempt "$WINDOWS_PE_SIGNED_ATTEMPT" --out signed/canonical --receipt signed/canonical/artifact-intake.json
-        mkdir -p signed
-        cp -R raw/tail/core signed/core
-        cp -R retained-apps/apps signed/apps
-        cp retained-apps/app-msi-signatures.json signed/app-msi-signatures.json
-        cp retained-apps/app-chain-context.json signed/app-chain-context.json
-      shell: bash
-      env:
-        WINDOWS_APP_SIGNED_ID: '14571930972'
-        WINDOWS_APP_SIGNED_DIGEST: f4465373d669e59eac02add3d821ea670b801870ff51f9c4c82094000c67712e
-        WINDOWS_APP_SIGNED_ATTEMPT: '1'
-        WINDOWS_PE_SIGNED_ID: '14570789689'
-        WINDOWS_PE_SIGNED_DIGEST: 519bc5f6c0709dbddae4a8259afbaaec5787aa99c597e70981cfc61c3bf2bfb4
-        WINDOWS_PE_SIGNED_ATTEMPT: '1'
-    - name: pinned WiX packages
-      run: python3 windows/wix_packages.py --dest wix-packages --env "$GITHUB_ENV"
-    - name: wix
-      run: |-
-        dotnet tool install --global wix --version "$WIX_VERSION" --configfile "$WIX_NUGET_CONFIG"
-        echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
-    - name: exact pinned Microsoft signature tools
-      run: python3 windows/windows_signing.py prepare-tools --root "$RUNNER_TEMP/signing-tools" --github-env "$GITHUB_ENV"
-    - name: download pinned SimplySign Desktop installer
-      shell: pwsh
-      run: |-
-        $policy = Get-Content windows/certum_simplysign.json -Raw | ConvertFrom-Json
-        Invoke-WebRequest -Uri $policy.installer.url -OutFile "$env:RUNNER_TEMP/simplysign.msi"
-    - name: connect exact reviewed signing identity
-      shell: pwsh
-      env:
-        CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
-        CERTUM_OTP_URI: ${{ secrets.CERTUM_OTP_URI }}
-      run: ./windows/certum_simplysign.ps1 -Mode Connect -InstallerPath "$env:RUNNER_TEMP/simplysign.msi" -SessionPath "$env:RUNNER_TEMP/signing-session.json"
-    - name: sign rebuilt core MSI containers only
-      if: ${{ !inputs.windows_tail_ba_only }}
-      run: python3 windows/windows_signing.py sign-msi --scope core --retained-signatures signed/app-msi-signatures.json --policy windows/certum_simplysign.json
-        --signtool "$SIGNTOOL" --root signed --receipt signed/signatures.json --native-roster pypi.tsv --producer-context retained-apps/app-chain-context.json
-        --source "$RETAINED_SOURCE" --run-id "$RETAINED_RUN" --version 0.8.0 --artifact-id 14571930972 --artifact-name windows-app-signed-1 --artifact-digest
-        f4465373d669e59eac02add3d821ea670b801870ff51f9c4c82094000c67712e --artifact-attempt 1
-      shell: bash
-    - name: sign exact fresh BA source map
-      run: |-
-        python3 - <<'PY'
-        import os,json,sys,hashlib,pathlib,shutil,subprocess
-        from pathlib import Path
-        sys.path.insert(0,'windows')
-        import windows_signing as s
-        sys.path.insert(0,'scripts/train/steps')
-        import build_application_msis as t
-        o=t.load_owner('windows/apps/build_bundle.py','tail_bundle_owner')
-        f=Path('signed/core/abstraction-x64.msi')
-        c=json.loads(Path('signed/apps/chain.json').read_bytes())
-        c=o.validate_chain(dict(c,core=dict(file=str(f.resolve()),sha256=hashlib.sha256(f.read_bytes()).hexdigest(),bytes=f.stat().st_size)),Path('signed/apps'))
-        b=o.burn_chain(c)
-        t.sign_bundle_actions({a['id'] for a in b['apps']},Path('raw/tail'),s,catalog_maintenance=len(c['apps'])!=len(b['apps']))
-        shutil.copytree('raw/tail/shared-bundle','signed/shared-bundle')
-        PY
-      shell: bash
-    - name: disconnect owned signing session
-      if: always()
-      shell: pwsh
-      run: ./windows/certum_simplysign.ps1 -Mode Disconnect -SessionPath "$env:RUNNER_TEMP/signing-session.json"
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-      id: artifact
-      with:
-        name: windows-msi-signed-${{ github.run_attempt }}
-        path: |-
-          signed/core/
-          signed/apps/
-          signed/shared-bundle/
-          signed/signatures.json
-          signed/app-chain-context.json
-        if-no-files-found: error
-    environment: signing
-  windows-tail-bundle:
-    needs:
-    - source-guard
-    - windows-tail-msi-sign
-    if: ${{ !cancelled() && needs.source-guard.result == 'success' && inputs.windows_tail_only && !inputs.windows_tail_sign_resume
-      && ((inputs.windows_tail_bundle_resume && needs.windows-tail-msi-sign.result == 'skipped')
-      || (!inputs.windows_tail_bundle_resume && needs.windows-tail-msi-sign.result == 'success'))
-      && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch'
-      && github.ref == 'refs/heads/release/0.8.0' && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis' }}
-    runs-on: windows-latest
-    timeout-minutes: 90
-    permissions:
-      contents: read
-      actions: read
-    env:
-      RETAINED_SOURCE: 01262f10443507fd14fcc17af0882037c5371caf
-      RETAINED_RUN: '44599443425'
-      CANDIDATE_SHA: ${{ github.sha }}
-      CANDIDATE_VERSION: 0.8.0
-      GH_TOKEN: ${{ github.token }}
-      MSI_SOURCE: ${{ inputs.windows_tail_bundle_resume && '103e3fadfd635dff8a9174b0e42bea31f0339ca5' || github.sha }}
-      MSI_RUN: ${{ inputs.windows_tail_bundle_resume && '44736549944' || github.run_id }}
-      MSI_ARTIFACT_ID: ${{ inputs.windows_tail_bundle_resume && '14629675161' || needs.windows-tail-msi-sign.outputs.artifact-id }}
-      MSI_ARTIFACT_DIGEST: ${{ inputs.windows_tail_bundle_resume && '58d0ca8935c28a93fbb558e3afe748ddb08300fcd0b096bc89f5e45fe2a9de9b' || needs.windows-tail-msi-sign.outputs.artifact-digest }}
-      MSI_ARTIFACT_ATTEMPT: ${{ inputs.windows_tail_bundle_resume && '1' || needs.windows-tail-msi-sign.outputs.artifact-attempt }}
-    outputs:
-      artifact-id: ${{ steps.artifact.outputs.artifact-id }}
-      artifact-digest: ${{ steps.artifact.outputs.artifact-digest }}
-      artifact-attempt: ${{ github.run_attempt }}
-    steps:
-    - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-      with:
-        ref: ${{ github.sha }}
-    - name: receive immutable original application policy
-      shell: bash
-      run: git fetch --no-tags --depth=1 origin "$RETAINED_SOURCE"
-    - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
-      with:
-        python-version: '3.12'
-    - name: receive new windows-msi-signed
-      run: python3 windows/windows_signing.py consume --artifact-id "$MSI_ARTIFACT_ID" --digest "$MSI_ARTIFACT_DIGEST" --name "windows-msi-signed-$MSI_ARTIFACT_ATTEMPT"
-        --source "$MSI_SOURCE" --run-id "$MSI_RUN" --attempt "$MSI_ARTIFACT_ATTEMPT" --out signed-msis --receipt signed-msis/artifact-intake.json
-      shell: bash
-    - name: receive original canonical native files and complete app signature proof
-      run: |-
-        python3 windows/windows_signing.py consume --artifact-id "$WINDOWS_PE_SIGNED_ID" --digest "$WINDOWS_PE_SIGNED_DIGEST" --name windows-pe-signed-1 --source "$RETAINED_SOURCE" --run-id "$RETAINED_RUN" --attempt "$WINDOWS_PE_SIGNED_ATTEMPT" --out canonical --receipt canonical/artifact-intake.json
-        python3 windows/windows_signing.py consume --artifact-id "$WINDOWS_APP_SIGNED_ID" --digest "$WINDOWS_APP_SIGNED_DIGEST" --name windows-app-signed-1 --source "$RETAINED_SOURCE" --run-id "$RETAINED_RUN" --attempt "$WINDOWS_APP_SIGNED_ATTEMPT" --out retained-apps --receipt retained-apps/artifact-intake.json
-      shell: bash
-      env:
-        WINDOWS_PE_SIGNED_ID: '14570789689'
-        WINDOWS_PE_SIGNED_DIGEST: 519bc5f6c0709dbddae4a8259afbaaec5787aa99c597e70981cfc61c3bf2bfb4
-        WINDOWS_PE_SIGNED_ATTEMPT: '1'
-        WINDOWS_APP_SIGNED_ID: '14571930972'
-        WINDOWS_APP_SIGNED_DIGEST: f4465373d669e59eac02add3d821ea670b801870ff51f9c4c82094000c67712e
-        WINDOWS_APP_SIGNED_ATTEMPT: '1'
-    - name: pinned WiX packages
-      run: python3 windows/wix_packages.py --dest wix-packages --env "$GITHUB_ENV"
-    - name: wix
-      run: |-
-        dotnet tool install --global wix --version "$WIX_VERSION" --configfile "$WIX_NUGET_CONFIG"
-        echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
-    - name: exact pinned Microsoft signature tools
-      run: python3 windows/windows_signing.py prepare-tools --root "$RUNNER_TEMP/signing-tools" --github-env "$GITHUB_ENV"
-    - name: independently verify both new signed core MSI inventories
-      shell: bash
-      run: python3 windows/windows_signing.py verify-msis --root signed-msis/core --canonical canonical/native/abstraction_ipc.dll --policy windows/certum_simplysign.json
-        --signtool "$SIGNTOOL" --receipt new-core-native-verification.json --native-roster pypi.tsv
-    - name: compose finite core view from independently native-verified containers
-      run: |-
-        python3 - <<'PY'
-        import os,json,sys,hashlib,pathlib,shutil,subprocess
-        from pathlib import Path
-        sys.path.insert(0,'windows')
-        import windows_signing as s
-
-        Path('release-view').mkdir()
-        for arch in ('x64','arm64'):
-         shutil.copyfile('signed-msis/core/abstraction-'+arch+'.msi','release-view/abstraction-'+arch+'.msi')
-        # This finite derived core view grants no verified-release/API identity.
-        files=sorted(p for p in Path('release-view').iterdir() if p.is_file() and p.name!='SHA256SUMS')
-        Path('release-view/SHA256SUMS').write_text(''.join(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n' for p in files))
-        PY
-      shell: bash
-    - name: join complete original app signatures in a separate derived assembly view
-      run: |-
-        python3 - <<'PY'
-        import os,json,sys,hashlib,shutil
-        from pathlib import Path
-        sys.path.insert(0,'windows')
-        import windows_signing as s
-        policy_raw=Path('windows/certum_simplysign.json').read_bytes()
-        policy=json.loads(policy_raw);policy_sha=hashlib.sha256(policy_raw).hexdigest()
-        current=s.verify_receipt(json.loads(Path('signed-msis/signatures.json').read_bytes()),policy,
-         Path('signed-msis'),policy_sha256=policy_sha)
-        original=s.verify_receipt(json.loads(Path('retained-apps/signatures.json').read_bytes()),policy,
-         Path('retained-apps'),policy_sha256=policy_sha)
-        proofs={row['name']:row for row in current['files']}
-        for row in original['files']:
-         if row['name'] in proofs and proofs[row['name']]!=row:
-          raise ValueError('retained app signature proof conflicts with the new signed carrier')
-         proofs[row['name']]=row
-        for name,row in proofs.items():
-         actual=s.verify(s.member(Path('signed-msis'),name),policy,os.environ['SIGNTOOL'])
-         if any(actual[key]!=row[key] for key in ('sha256','bytes')):
-          raise ValueError('assembly signature member differs from its native-verified original bytes')
-        shutil.copytree('signed-msis','assembly-input',ignore=shutil.ignore_patterns(s.INTAKE_RECEIPT))
-        # Preserve both API-admitted roots; this is an ordinary derived view.
-        Path('assembly-input/signatures.json').write_text(json.dumps(dict(current,
-         files=[proofs[name] for name in sorted(proofs)]),sort_keys=True)+'\n')
-        PY
-      shell: bash
-    - name: prepare signed chain with original app bindings
-      run: python3 windows/windows_signing.py prepare-chain --root assembly-input --release release-view --out setup --policy windows/certum_simplysign.json
-        --signtool "$SIGNTOOL" --producer-context signed-msis/app-chain-context.json --source "$MSI_SOURCE" --run-id "$MSI_RUN" --version
-        0.8.0 --artifact-id "$MSI_ARTIFACT_ID" --artifact-name "windows-msi-signed-$MSI_ARTIFACT_ATTEMPT" --artifact-digest "$MSI_ARTIFACT_DIGEST" --artifact-attempt
-        "$MSI_ARTIFACT_ATTEMPT" --producer-source "$RETAINED_SOURCE" --producer-run-id "$RETAINED_RUN" --producer-run-attempt 1
-      shell: bash
-    - name: assemble Setup from new signed core and BA
-      run: |-
-        python3 - <<'PY'
-        import os,json,sys,hashlib,pathlib,shutil,subprocess
-        from pathlib import Path
-        sys.path.insert(0,'windows')
-        import windows_signing as s
-
-        o=s.bundle_owner()
-        c=o.read_chain(Path('setup/chain.json').resolve())
-        Path('setup/upgrade.exe').write_bytes(o.core_upgrade_binary('wix',Path(c['core']['file'])))
-        receipt=Path('signed-msis/shared-bundle/bundle-actions-receipt.json')
-        subprocess.run(o.setup_command(python=sys.executable,chain=Path('setup/chain.json'),
-         bal_ext=os.environ['WIX_BAL_EXT'],util_ext=os.environ['WIX_UTIL_EXT'],upgrade_binary=Path('setup/upgrade.exe'),
-         actions_dll=Path('signed-msis/shared-bundle/oa_bundle_actions.dll'),actions_receipt=receipt,
-         actions_receipt_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest(),catalog_maintenance=True,
-         out=Path('setup/bundle')),check=True)
-        PY
-      shell: bash
-    - name: retain exact distribution and immutable original app context
-      run: |-
-        mkdir setup-dist
-        cp setup/bundle/OpenAbstractions-Setup-0.8.0.exe setup/bundle/bundle-receipt.json setup-dist/
-        python3 windows/windows_signing.py copy-chain --root setup --out setup-dist --producer-context signed-msis/app-chain-context.json --source "$MSI_SOURCE" --run-id "$MSI_RUN" --version 0.8.0 --artifact-id "$MSI_ARTIFACT_ID" --artifact-name "windows-msi-signed-$MSI_ARTIFACT_ATTEMPT" --artifact-digest "$MSI_ARTIFACT_DIGEST" --artifact-attempt "$MSI_ARTIFACT_ATTEMPT" --producer-source "$RETAINED_SOURCE" --producer-run-id "$RETAINED_RUN" --producer-run-attempt 1
-        (cd setup-dist && sha256sum ./*.exe ./*.json $(ls ./*.msi 2>/dev/null) > SHA256SUMS.setup)
-      shell: bash
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-      id: artifact
-      with:
-        name: setup-bundle-raw-${{ github.run_attempt }}
-        path: setup-dist/
-        if-no-files-found: error
-  windows-tail-bundle-sign:
-    needs:
-    - source-guard
-    - windows-tail-bundle
-    if: ${{ !cancelled() && needs.source-guard.result == 'success' && inputs.windows_tail_only
-      && ((inputs.windows_tail_sign_resume && needs.windows-tail-bundle.result == 'skipped')
-      || (!inputs.windows_tail_sign_resume && needs.windows-tail-bundle.result == 'success'))
-      && github.repository == 'openabstractions/redist' && github.event_name == 'workflow_dispatch'
-      && github.ref == 'refs/heads/release/0.8.0' && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis' }}
-    runs-on: windows-latest
-    timeout-minutes: 90
-    permissions:
-      contents: read
-      actions: read
-    env:
-      RETAINED_SOURCE: 01262f10443507fd14fcc17af0882037c5371caf
-      RETAINED_RUN: '44599443425'
-      CANDIDATE_SHA: ${{ github.sha }}
-      CANDIDATE_VERSION: 0.8.0
-      GH_TOKEN: ${{ github.token }}
-      OA_CERTUM_SIGNING_ONLY: '1'
-      RAW_SOURCE: ${{ inputs.windows_tail_sign_resume && '622e6198a3075d01fa0f5ded9dbf83ada4734413' || github.sha }}
-      RAW_RUN: ${{ inputs.windows_tail_sign_resume && '44647416372' || github.run_id }}
-      RAW_ARTIFACT_ID: ${{ inputs.windows_tail_sign_resume && '14588708492' || needs.windows-tail-bundle.outputs.artifact-id }}
-      RAW_ARTIFACT_DIGEST: ${{ inputs.windows_tail_sign_resume && 'a61103c2a62e6a31b4f5b78bf56c0563f7e42096f8cf5d0e5b76081061365402' || needs.windows-tail-bundle.outputs.artifact-digest }}
-      RAW_ARTIFACT_ATTEMPT: ${{ inputs.windows_tail_sign_resume && '1' || needs.windows-tail-bundle.outputs.artifact-attempt }}
-    outputs:
-      artifact-id: ${{ steps.artifact.outputs.artifact-id }}
-      artifact-digest: ${{ steps.artifact.outputs.artifact-digest }}
-      artifact-attempt: ${{ github.run_attempt }}
-    steps:
-    - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-      with:
-        ref: ${{ github.sha }}
-    - name: receive immutable original application policy
-      shell: bash
-      run: git fetch --no-tags --depth=1 origin "$RETAINED_SOURCE"
-    - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
-      with:
-        python-version: '3.12'
-    - name: receive new setup-bundle-raw
-      run: python3 windows/windows_signing.py consume --artifact-id "$RAW_ARTIFACT_ID" --digest "$RAW_ARTIFACT_DIGEST" --name "setup-bundle-raw-$RAW_ARTIFACT_ATTEMPT"
-        --source "$RAW_SOURCE" --run-id "$RAW_RUN" --attempt "$RAW_ARTIFACT_ATTEMPT" --out setup-dist --receipt setup-dist/artifact-intake.json
-      shell: bash
-    - name: pinned WiX packages
-      run: python3 windows/wix_packages.py --dest wix-packages --env "$GITHUB_ENV"
-    - name: wix
-      run: |-
-        dotnet tool install --global wix --version "$WIX_VERSION" --configfile "$WIX_NUGET_CONFIG"
-        echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
-    - name: exact pinned Microsoft signature tools
-      run: python3 windows/windows_signing.py prepare-tools --root "$RUNNER_TEMP/signing-tools" --github-env "$GITHUB_ENV"
-    - name: download pinned SimplySign Desktop installer
-      shell: pwsh
-      run: |-
-        $policy = Get-Content windows/certum_simplysign.json -Raw | ConvertFrom-Json
-        Invoke-WebRequest -Uri $policy.installer.url -OutFile "$env:RUNNER_TEMP/simplysign.msi"
-    - name: connect exact reviewed signing identity
-      shell: pwsh
-      env:
-        CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
-        CERTUM_OTP_URI: ${{ secrets.CERTUM_OTP_URI }}
-      run: ./windows/certum_simplysign.ps1 -Mode Connect -InstallerPath "$env:RUNNER_TEMP/simplysign.msi" -SessionPath "$env:RUNNER_TEMP/signing-session.json"
-    - name: sign new detached engine and attached Setup
-      run: python3 windows/windows_signing.py sign-bundle --policy windows/certum_simplysign.json --signtool "$SIGNTOOL" --root setup-dist --receipt
-        setup-dist/bundle-receipt.json --producer-context setup-dist/app-chain-context.json --source "$RAW_SOURCE" --run-id "$RAW_RUN" --version
-        0.8.0 --artifact-id "$RAW_ARTIFACT_ID" --artifact-name "setup-bundle-raw-$RAW_ARTIFACT_ATTEMPT" --artifact-digest "$RAW_ARTIFACT_DIGEST" --artifact-attempt
-        "$RAW_ARTIFACT_ATTEMPT" --producer-source "$RETAINED_SOURCE" --producer-run-id "$RETAINED_RUN" --producer-run-attempt 1
-      shell: bash
-    - name: disconnect owned signing session
-      if: always()
-      shell: pwsh
-      run: ./windows/certum_simplysign.ps1 -Mode Disconnect -SessionPath "$env:RUNNER_TEMP/signing-session.json"
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-      id: artifact
-      with:
-        name: setup-bundle-${{ github.run_attempt }}
-        path: |-
-          setup-dist/
-          !setup-dist/artifact-intake.json
-        if-no-files-found: error
-    environment: signing
-  windows-tail-verify:
-    needs:
-    - windows-tail-bundle-sign
-    if: ${{ !cancelled() && inputs.windows_tail_only && needs.windows-tail-bundle-sign.result == 'success' }}
-    runs-on: windows-latest
-    timeout-minutes: 90
-    permissions:
-      contents: read
-      actions: read
-    env:
-      RETAINED_SOURCE: 01262f10443507fd14fcc17af0882037c5371caf
-      RETAINED_RUN: '44599443425'
-      CANDIDATE_SHA: ${{ github.sha }}
-      CANDIDATE_VERSION: 0.8.0
-      GH_TOKEN: ${{ github.token }}
-    outputs:
-      artifact-id: ${{ steps.artifact.outputs.artifact-id }}
-      artifact-digest: ${{ steps.artifact.outputs.artifact-digest }}
-      artifact-attempt: ${{ github.run_attempt }}
-    steps:
-    - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
-      with:
-        ref: ${{ github.sha }}
-    - name: receive immutable original application policy
-      shell: bash
-      run: git fetch --no-tags --depth=1 origin "$RETAINED_SOURCE"
-    - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
-      with:
-        python-version: '3.12'
-    - name: receive new setup-bundle
-      run: python3 windows/windows_signing.py consume --artifact-id "$ARTIFACT_ID" --digest "$ARTIFACT_DIGEST" --name "setup-bundle-$ARTIFACT_ATTEMPT"
-        --source "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$ARTIFACT_ATTEMPT" --out setup-dist --receipt setup-dist/artifact-intake.json
-      shell: bash
-      env:
-        ARTIFACT_ID: ${{ needs.windows-tail-bundle-sign.outputs.artifact-id }}
-        ARTIFACT_DIGEST: ${{ needs.windows-tail-bundle-sign.outputs.artifact-digest }}
-        ARTIFACT_ATTEMPT: ${{ needs.windows-tail-bundle-sign.outputs.artifact-attempt }}
-    - name: pinned WiX packages
-      run: python3 windows/wix_packages.py --dest wix-packages --env "$GITHUB_ENV"
-    - name: wix
-      run: |-
-        dotnet tool install --global wix --version "$WIX_VERSION" --configfile "$WIX_NUGET_CONFIG"
-        echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
-    - name: exact pinned Microsoft signature tools
-      run: python3 windows/windows_signing.py prepare-tools --root "$RUNNER_TEMP/signing-tools" --github-env "$GITHUB_ENV"
-    - name: independent native verification and new assembly installed facts
-      run: python3 windows/windows_signing.py verify-bundle --policy windows/certum_simplysign.json --signtool "$SIGNTOOL" --root setup-dist --producer-context
-        setup-dist/app-chain-context.json --source "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --version 0.8.0 --artifact-id "$CONTEXT_ID" --artifact-name
-        "setup-bundle-$CONTEXT_ATTEMPT" --artifact-digest "$CONTEXT_DIGEST" --artifact-attempt "$CONTEXT_ATTEMPT" --producer-source "$RETAINED_SOURCE"
-        --producer-run-id "$RETAINED_RUN" --producer-run-attempt 1 --run-attempt "$GITHUB_RUN_ATTEMPT" --setup-fixture test_setup_runtime.ps1 --installed-inputs
-        setup-installed-inputs.json
-      shell: bash
-      env:
-        CONTEXT_ID: ${{ needs.windows-tail-bundle-sign.outputs.artifact-id }}
-        CONTEXT_DIGEST: ${{ needs.windows-tail-bundle-sign.outputs.artifact-digest }}
-        CONTEXT_ATTEMPT: ${{ needs.windows-tail-bundle-sign.outputs.artifact-attempt }}
-    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-      id: artifact
-      with:
-        name: setup-installed-inputs-${{ github.run_attempt }}
-        path: setup-installed-inputs.json
-        if-no-files-found: error
-    - name: exact signed Setup hosted elevated install readiness and removal
-      if: ${{ !inputs.windows_tail_ba_only && !inputs.windows_tail_bundle_resume }}
-      shell: powershell
-      timeout-minutes: 25
-      run: |
-        $ErrorActionPreference = 'Stop'
-        $inputs = Get-Content -LiteralPath setup-installed-inputs.json -Raw | ConvertFrom-Json
-        $bundle = Join-Path (Resolve-Path setup-dist).Path $inputs.bundle.name
-        $fixture = (Resolve-Path test_setup_runtime.ps1).Path
-        $result = Join-Path $PWD 'setup-installed-diagnostics'
-        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $fixture -HostedElevated -BundlePath $bundle -BundleSha256 $inputs.bundle.sha256 -ExpectedRuntimeSha256 $inputs.runtime.sha256 -FixtureSha256 $inputs.fixture.sha256 -ModuleSha256 $inputs.module.sha256 -ArtifactSource $env:CANDIDATE_SHA -AcceptanceTool $env:CANDIDATE_SHA -Version $env:CANDIDATE_VERSION -ResultDirectory $result
-        if ($LASTEXITCODE -ne 0) { throw "Hosted Setup fixture exited $LASTEXITCODE" }
-        python windows/windows_signing.py check-setup-installed --root setup-dist --policy windows/certum_simplysign.json --installed-inputs setup-installed-inputs.json --installed-result "$result/receipt.json" --setup-fixture test_setup_runtime.ps1 --source "$env:CANDIDATE_SHA" --run-id "$env:GITHUB_RUN_ID" --run-attempt "$env:GITHUB_RUN_ATTEMPT" --version "$env:CANDIDATE_VERSION"
-        if ($LASTEXITCODE -ne 0) { throw "Hosted Setup terminal validation exited $LASTEXITCODE" }
-    - name: retain exact Setup installed acceptance evidence
-      if: always()
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-      with:
-        name: setup-installed-${{ github.run_attempt }}
-        path: |
-          setup-installed-inputs.json
-          setup-installed-diagnostics/
-        if-no-files-found: error
-        include-hidden-files: true

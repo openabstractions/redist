@@ -41,6 +41,7 @@
          contained runtime. Keep graceful Restart Manager shutdown enabled. -->
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="0" />
     <Property Id="OAUPGRADECHAIN" Secure="yes" />
+    <Property Id="OaPackagePrograms" Value="$(var.OaPackagePrograms)" />
     <Property Id="MSIRMSHUTDOWN" Value="0" />
     <!-- AdminUser reports the installing token itself. Without this, Windows sets
          AdminUser wherever Privileged is set, including AlwaysInstallElevated for
@@ -65,19 +66,17 @@
     <?else?><?define NoLocalStores = " The local model stores feature is not in it; abstraction-storage-over-local-stores publishes nowhere yet, so this build could not obtain inventoryd." ?><?endif?>
     <?if $(var.ModelHost) = yes ?><?define NoModelHost = "" ?>
     <?else?><?define NoModelHost = " The model host feature is not in it; this build was given no source or binary for modelhostd." ?><?endif?>
+    <?if $(var.Residency) = yes ?><?define NoResidency = "" ?>
+    <?else?><?define NoResidency = " Model residency is not in it; this build was given no source or binary for residencyd." ?><?endif?>
     <?if $(var.ModelHostEngine) = yes ?><?define NoModelHostEngine = "" ?>
     <?else?><?define NoModelHostEngine = " The reviewed ModelHost chat engine is not in this package; Windows ARM64 has no reviewed engine pin." ?><?endif?>
-    <?if $(var.LemonadeImage) = yes ?><?define NoLemonadeImage = "" ?>
-    <?else?><?define NoLemonadeImage = " Local image generation is not in it; this build has no qualified x64 lemonaded provider." ?><?endif?>
-    <?if $(var.PyTorchImage) = yes ?><?define NoPyTorchImage = "" ?>
-    <?else?><?define NoPyTorchImage = " The PyTorch picture feature is not in this build." ?><?endif?>
     <?if $(var.McpGateway) = yes ?><?define NoMcpGateway = "" ?>
     <?else?><?define NoMcpGateway = " The MCP gateway feature is not in it; this build was given no source or binary for openabstractions-mcp." ?><?endif?>
     <?if $(var.IpcLibrary) = yes ?><?define NoIpcLibrary = "" ?>
     <?else?><?define NoIpcLibrary = " The native IPC library for applications is not in it; this build was given none, and Windows ARM64 has no build of it." ?><?endif?>
     <?if $(var.SystemHelper) = yes ?><?define NoSystemHelper = "" ?>
     <?else?><?define NoSystemHelper = " The protected-operation helper is not in it; this build was given no source or binary for openabstractions-system." ?><?endif?>
-    <?define Absent = "$(var.NoSystemHelper)$(var.NoIpcLibrary)$(var.NoPanel)$(var.NoCpp)$(var.NoLocalStores)$(var.NoModelHost)$(var.NoModelHostEngine)$(var.NoLemonadeImage)$(var.NoPyTorchImage)$(var.NoMcpGateway)" ?>
+    <?define Absent = "$(var.NoSystemHelper)$(var.NoIpcLibrary)$(var.NoPanel)$(var.NoCpp)$(var.NoLocalStores)$(var.NoModelHost)$(var.NoResidency)$(var.NoModelHostEngine)$(var.NoMcpGateway)" ?>
     <?if $(var.Absent) = "" ?>
     <Property Id="ARPCOMMENTS" Value="Shared services for your apps." />
     <?else?>
@@ -228,13 +227,19 @@
                  Guid="DF0E0032-60EA-40BE-883F-375F99998356" Condition="NOT ALLUSERS">
         <RegistryValue Root="HKCU" Key="Software\OpenAbstractions\Abstraction"
                        Name="version" Type="string" Value="$(var.Version)" KeyPath="yes" />
-        <RemoveRegistryKey Root="HKCU" Key="Software\OpenAbstractions" Action="removeOnUninstall" />
+        <!-- The tools folder: a catalog engine's own installer places its
+             provider program there (installer/engines/engine.wxs). -->
+        <RegistryValue Root="HKCU" Key="Software\OpenAbstractions\Abstraction"
+                       Name="tools" Type="string" Value="[ToolsFolder]" />
       </Component>
       <Component Id="RegistryRootForEveryone" Directory="APPLICATIONFOLDER"
                  Guid="655FB4AA-965B-4835-93D4-DF1B4E22F00D" Condition="ALLUSERS">
         <RegistryValue Root="HKLM" Key="Software\OpenAbstractions\Abstraction"
                        Name="version" Type="string" Value="$(var.Version)" KeyPath="yes" />
-        <RemoveRegistryKey Root="HKLM" Key="Software\OpenAbstractions" Action="removeOnUninstall" />
+        <!-- The tools folder: a catalog engine's own installer places its
+             provider program there (installer/engines/engine.wxs). -->
+        <RegistryValue Root="HKLM" Key="Software\OpenAbstractions\Abstraction"
+                       Name="tools" Type="string" Value="[ToolsFolder]" />
       </Component>
       <Component Id="RegistryRootPredecessor" Directory="APPLICATIONFOLDER"
                  Guid="8821E881-5E73-465E-904E-EF7FC1223A5C" Condition="WIX_UPGRADE_DETECTED">
@@ -275,15 +280,15 @@
          InstallExecute flushes the chain before any file is replaced. -->
 
     <CustomAction Id="BeginMachineUpgradeExclusion" BinaryRef="UpgradeSupervisorCode"
-                  ExeCommand="service begin-upgrade --machine &quot;[APPLICATIONFOLDER].&quot; --related &quot;[WIX_UPGRADE_DETECTED]&quot; --chain &quot;[OAUPGRADECHAIN]&quot;"
+                  ExeCommand="service begin-upgrade --machine &quot;[APPLICATIONFOLDER].&quot; --related &quot;[WIX_UPGRADE_DETECTED]&quot; --chain &quot;[OAUPGRADECHAIN]&quot; --incoming &quot;[ProductCode]&quot; &quot;[ProductVersion]&quot;"
                   Execute="deferred" Impersonate="no" Return="check" />
     <CustomAction Id="EndMachineUpgradeExclusion" BinaryRef="UpgradeSupervisorCode"
-                  ExeCommand="service end-upgrade --machine"
+                  ExeCommand="service end-upgrade --machine --incoming &quot;[ProductCode]&quot; --folder &quot;[APPLICATIONFOLDER].&quot; --programs &quot;[OaPackagePrograms]&quot;"
                   Execute="commit" Impersonate="no" Return="check" />
     <!-- Machine rollback: release the record and start every per-session
          instance of the restored registration that is not running. -->
     <CustomAction Id="RestartPreviousSupervisor" BinaryRef="UpgradeSupervisorCode"
-                  ExeCommand="service start --machine"
+                  ExeCommand="service start --machine --programs &quot;[OaPackagePrograms]&quot;"
                   Execute="rollback" Impersonate="no" Return="ignore" />
     <!-- The Target column is Formatted and an EXE action cannot read
          CustomActionData, so the folder is formatted into the command line when
@@ -293,20 +298,17 @@
          read through the MSI API, so a predecessor in a non-default folder is
          covered where it lives. -->
     <CustomAction Id="BeginUserUpgradeExclusion" BinaryRef="UpgradeSupervisorCode"
-                  ExeCommand="service begin-upgrade --user &quot;[APPLICATIONFOLDER].&quot; --related &quot;[WIX_UPGRADE_DETECTED]&quot;"
+                  ExeCommand="service begin-upgrade --user &quot;[APPLICATIONFOLDER].&quot; --related &quot;[WIX_UPGRADE_DETECTED]&quot; --incoming &quot;[ProductCode]&quot; &quot;[ProductVersion]&quot;"
                   Execute="deferred" Impersonate="yes" Return="check" />
     <CustomAction Id="EndUserUpgradeExclusion" BinaryRef="UpgradeSupervisorCode"
-                  ExeCommand="service end-upgrade --user"
+                  ExeCommand="service end-upgrade --user --incoming &quot;[ProductCode]&quot; --folder &quot;[APPLICATIONFOLDER].&quot; --programs &quot;[OaPackagePrograms]&quot;"
                   Execute="commit" Impersonate="yes" Return="check" />
-    <!-- Per-user rollback: release the record and run each related product's
-         own activation from its recorded folder, so the previous runtime
-         answers again before the next sign-in: jobdw.exe with the runtime
-         flag for 0.1.6 and 0.1.7, openabstractionsw.exe from 0.1.8. A failure is
-         logged to installer-actions.txt and does not block the rollback. The
-         related product is still registered when this runs, because the
-         predecessor is removed only after InstallFinalize. -->
+    <!-- Per-user rollback: hold the proved programs in the related product's
+         recorded folder before releasing the exclusion. An unavailable
+         proof is logged without preventing Windows Installer's rollback.
+         The predecessor is still registered until after InstallFinalize. -->
     <CustomAction Id="RestartPreviousUserSupervisor" BinaryRef="UpgradeSupervisorCode"
-                  ExeCommand="service start --related &quot;[WIX_UPGRADE_DETECTED]&quot;"
+                  ExeCommand="service start --related &quot;[WIX_UPGRADE_DETECTED]&quot; --programs &quot;[OaPackagePrograms]&quot;"
                   Execute="rollback" Impersonate="yes" Return="ignore" />
     <!-- Removal exclusion. A real removal holds the same exclusion for this
          product's own folder before any file goes, and begin-removal closes
@@ -326,7 +328,7 @@
                   ExeCommand="service end-upgrade --machine"
                   Execute="commit" Impersonate="no" Return="check" />
     <CustomAction Id="RestartRemovedSupervisor" BinaryRef="UpgradeSupervisorCode"
-                  ExeCommand="service start --machine"
+                  ExeCommand="service start --machine --folder &quot;[APPLICATIONFOLDER].&quot; --programs &quot;[OaPackagePrograms]&quot;"
                   Execute="rollback" Impersonate="no" Return="ignore" />
     <CustomAction Id="BeginUserRemovalExclusion" BinaryRef="UpgradeSupervisorCode"
                   ExeCommand="service begin-removal --user &quot;[APPLICATIONFOLDER].&quot;"
@@ -335,7 +337,7 @@
                   ExeCommand="service end-upgrade --user"
                   Execute="commit" Impersonate="yes" Return="check" />
     <CustomAction Id="RestartRemovedUserSupervisor" BinaryRef="UpgradeSupervisorCode"
-                  ExeCommand="service start --user &quot;[APPLICATIONFOLDER].&quot; [ProductVersion]"
+                  ExeCommand="service start --user &quot;[APPLICATIONFOLDER].&quot; [ProductVersion] --programs &quot;[OaPackagePrograms]&quot;"
                   Execute="rollback" Impersonate="yes" Return="ignore" />
     <!-- Fresh machine installs and repairs register the host inside the
          transaction, with the elevated token the SCM needs, and undo it on
@@ -347,6 +349,12 @@
                   Execute="deferred" Impersonate="no" Return="check" />
     <CustomAction Id="RollbackSupervisor" FileRef="openabstractions.exe" ExeCommand="host unregister"
                   Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="VerifyMachinePrograms" BinaryRef="UpgradeSupervisorCode"
+                  ExeCommand="service verify-programs --machine &quot;[APPLICATIONFOLDER].&quot; --programs &quot;[OaPackagePrograms]&quot;"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="VerifyUserPrograms" BinaryRef="UpgradeSupervisorCode"
+                  ExeCommand="service verify-programs --user &quot;[APPLICATIONFOLDER].&quot; --programs &quot;[OaPackagePrograms]&quot;"
+                  Execute="deferred" Impersonate="yes" Return="check" />
     <!-- 0.1.5 and 0.1.6 run their own `service uninstall` while being removed,
          and that removal happens after this version registered
          `OpenAbstractionsSupervisor`. Nothing deferred can run after
@@ -356,7 +364,8 @@
          policy. It reaches the SCM with the token that started msiexec;
          Return="check" reports a machine upgrade that could not register its
          host. -->
-    <CustomAction Id="RegisterSupervisorAfterRemoval" FileRef="openabstractions.exe" ExeCommand="host register"
+    <CustomAction Id="RegisterSupervisorAfterRemoval" BinaryRef="UpgradeSupervisorCode"
+                  ExeCommand="host register --folder &quot;[APPLICATIONFOLDER].&quot; --programs &quot;[OaPackagePrograms]&quot;"
                   Execute="immediate" Return="check" />
     <?if $(var.Panel) = yes ?>
     <!-- 0.4's retired tray component deletes the shared Panel key during its
@@ -382,42 +391,77 @@
          shared service name from RegisterSupervisorAfterRemoval onwards. -->
     <CustomAction Id="UnregisterSupervisor" FileRef="openabstractions.exe" ExeCommand="host unregister"
                   Execute="deferred" Impersonate="no" Return="check" />
-    <!-- TEMPORARY EXCEPTION (owner, 2026-10-06; TODO.md "Temporary exception:
-         sandbox root attributes"). Every OA sandbox carries one capability,
-         derived from the name openabstractions.sandbox (facade FAC-P3). A
-         machine install gives that capability one non-inherited entry on the
-         system drive's root and one on the profiles folder: SYNCHRONIZE and
-         FILE_READ_ATTRIBUTES on the folder itself, nothing it holds (provider
-         kit KIT-S7). An application whose start lstat-s every ancestor of its
-         folder needs it; an account's own folders are granted per session.
-         `host sandbox-roots` writes the entry with SetKernelObjectSecurity,
-         which never propagates through the drive; icacls and SetSecurityInfo
-         would. Removal takes exactly that entry back by SID, rights and
-         flags; a successor's upgrade keeps it. A failure is logged to
-         installer-actions.txt and stops nothing: only the sandboxed start
-         needs the entry. A per-user install has no administrator token and
-         writes neither. Remove these three actions once that application's
-         native path resolution is released and pinned. -->
+    <!-- The sandbox root entries (provider kit KIT-S7, ruling 49 item 1). The
+         box of an app whose declaration carries the ancestor-attributes
+         widening carries that app's capability. A machine install gives each
+         such capability one non-inherited entry on the system drive's root
+         and one on the profiles folder: SYNCHRONIZE and FILE_READ_ATTRIBUTES
+         on the folder itself, nothing it holds. No other box can read those
+         two folders' attributes. `host sandbox-roots` reaches the kit's one
+         writer, which uses SetKernelObjectSecurity and never propagates
+         through the drive; icacls and SetSecurityInfo would. grant also
+         takes back the entries of capabilities its machine record lists and
+         no declaration names, and the entry every sandbox carried before
+         0.9.0, so it repairs a revoke that failed. Removal takes each entry
+         back by SID, rights and flags; a successor's upgrade keeps them. Each
+         action returns its verdict: a failure names the folder and fails the
+         step. A per-user install has no administrator token and writes
+         neither. The grant runs the package's own program even if Windows
+         Installer kept an existing file at the installed name. -->
     <CustomAction Id="RollbackSandboxRoots" FileRef="openabstractions.exe" ExeCommand="host sandbox-roots revoke"
-                  Execute="rollback" Impersonate="no" Return="ignore" />
-    <CustomAction Id="GrantSandboxRoots" FileRef="openabstractions.exe" ExeCommand="host sandbox-roots grant"
-                  Execute="deferred" Impersonate="no" Return="ignore" />
+                  Execute="rollback" Impersonate="no" Return="check" />
+    <CustomAction Id="GrantSandboxRoots" BinaryRef="UpgradeSupervisorCode" ExeCommand="host sandbox-roots grant"
+                  Execute="deferred" Impersonate="no" Return="check" />
     <CustomAction Id="RevokeSandboxRoots" FileRef="openabstractions.exe" ExeCommand="host sandbox-roots revoke"
-                  Execute="deferred" Impersonate="no" Return="ignore" />
+                  Execute="deferred" Impersonate="no" Return="check" />
     <!-- A sandboxed session takes its own grants back at exit, the account's
          ancestors' attribute entries included. One that crashed and was never
          opened again leaves its manifest in the account's runtime state.
          Before the program goes, a real removal runs `service
          remove-sandboxes` as the removing account, which removes each
          leftover sandbox from its manifest's recorded snapshots and deletes
-         its profile. Other accounts' leftovers stay until each account runs
-         the same command. The command refuses an elevated token (a forged
-         folder entry must never be revoked with administrator rights), so an
-         elevated removal leaves them; as with the engine unlocks, an elevated
-         removal of a per-user install does not run it, and a failure stops
-         nothing. -->
+         its profile. The command refuses an elevated token with one line (a
+         forged snapshot must never be restored with administrator rights);
+         as with the engine unlocks, an elevated removal of a per-user install
+         does not run it. A manifest whose snapshots cannot be restored is
+         narrowed instead; only a sandbox whose entries remain fails the
+         removal. -->
     <CustomAction Id="RemoveLeftoverSandboxes" FileRef="openabstractions.exe" ExeCommand="service remove-sandboxes"
-                  Execute="immediate" Return="ignore" />
+                  Execute="immediate" Return="check" />
+    <!-- A machine removal reaches every account: each sandbox an account set
+         up is listed in %ProgramData%\abstraction\sandbox\accounts (provider
+         kit KIT-S9). `service remove-sandboxes` with its all-accounts flag, as
+         LocalSystem, removes every entry naming a listed sandbox's container
+         from each recorded path and everything below a folder grant. It adds
+         no entry and restores no snapshot, so a forged record only takes
+         access away from an OA sandbox. Records it cannot use are skipped
+         and named; an object it cannot narrow names its path and fails the
+         removal. -->
+    <CustomAction Id="RemoveAccountSandboxes" FileRef="openabstractions.exe" ExeCommand="service remove-sandboxes --all-accounts"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <!-- After a machine removal commits, %ProgramData%\abstraction\sandbox
+         serves nothing (provider kit KIT-S9, ruling 2026-11-26 item 3).
+         `service remove-sandboxes` with its records flag deletes it and
+         everything in it as LocalSystem, following no link, and names each
+         object it cannot delete in installer-actions.txt. A failed or
+         rolled-back removal keeps it for the next install's repair. Each
+         account's AppContainer profiles stay with that account until its own
+         removal. The Binary-table copy survives payload removal. -->
+    <CustomAction Id="RemoveSandboxRecords" BinaryRef="UpgradeSupervisorCode" ExeCommand="service remove-sandboxes --records"
+                  Execute="commit" Impersonate="no" Return="ignore" />
+    <!-- C:\ProgramData lets every account create %ProgramData%\abstraction
+         first, and its creator owns it; such a folder failed every machine
+         install. Before CreateFolders, `service repair-machine-folder` as
+         LocalSystem moves such a folder, or a link or file in its place,
+         aside as itself to abstraction.untrusted-<time> and creates the
+         folder owned by Administrators with MachineConfigFolderAcl's list;
+         a handle its maker kept names the moved folder. An administrator's
+         folder keeps its place, gets that list, and moves aside each child no
+         administrator owns; a child that cannot be moved fails the step. It
+         deletes nothing and follows no link. It runs from the Binary table:
+         the payload is not yet installed. -->
+    <CustomAction Id="RepairMachineFolder" BinaryRef="UpgradeSupervisorCode" ExeCommand="service repair-machine-folder"
+                  Execute="deferred" Impersonate="no" Return="check" />
     <!-- The Binary-table copy survives payload removal. Commit cleanup only
          removes this account's two exact-owned Run values; foreign edits and
          other accounts are retained. No cleanup runs during predecessor removal. -->
@@ -428,15 +472,22 @@
          `start` refuses an elevated token before anything else, launches the
          windowless host detached and waits for readiness. When Restart Manager
          also restarts a registered host after the transaction, one of the two
-         owns the endpoint and the other exits. -->
-    <CustomAction Id="StartUserRuntime" FileRef="openabstractionsw.exe"
-                  ExeCommand="start --require-unelevated"
-                  Execute="immediate" Impersonate="yes" Return="check" />
+         owns the endpoint and the other exits.
+         Starting the runtime never fails the install: an install with no
+         desktop (session 0, soak attempt 4 on 2026-11-28 ended 1722/1603)
+         leaves one "returned actual error code ... translated to success" line
+         in the Windows Installer log, and the runtime starts on its first
+         client call or at the next sign-in. installer/sandbox_session0.py
+         installs the core MSI from session 0 in Windows Sandbox. -->
+    <CustomAction Id="StartUserRuntime" BinaryRef="UpgradeSupervisorCode"
+                  ExeCommand="service start-installed --user &quot;[APPLICATIONFOLDER].&quot; --programs &quot;[OaPackagePrograms]&quot; --require-unelevated"
+                  Execute="immediate" Impersonate="yes" Return="ignore" />
     <?if $(var.Panel) = yes ?>
     <!-- The shared activation owner verifies the installed sibling and asks
          this account's unelevated desktop shell to dispatch it. No shell or a
          foreign desktop retains a deferred-delivery installer diagnostic. -->
-    <CustomAction Id="StartMachinePresenter" FileRef="openabstractionsw.exe" ExeCommand="service start-presenter --machine"
+    <CustomAction Id="StartMachinePresenter" BinaryRef="UpgradeSupervisorCode"
+                  ExeCommand="service start-installed --machine &quot;[APPLICATIONFOLDER].&quot; --programs &quot;[OaPackagePrograms]&quot;"
                   Execute="immediate" Impersonate="yes" Return="ignore" />
     <?endif?>
     <!-- ALLUSERS=2 with MSIINSTALLPERUSER=1 resolves per-user for every token,
@@ -476,10 +527,6 @@
          which the account can rewrite, and must not run at high integrity. -->
     <?if $(var.ModelHost) = yes ?>
     <CustomAction Id="UnlockModelHostEngine" FileRef="modelhostd.exe" ExeCommand="engine unlock"
-                  Execute="immediate" Return="ignore" />
-    <?endif?>
-    <?if $(var.LemonadeImage) = yes ?>
-    <CustomAction Id="UnlockLemonadeEngine" FileRef="lemonaded.exe" ExeCommand="engine unlock"
                   Execute="immediate" Return="ignore" />
     <?endif?>
     <!-- Antivirus, an indexer or a provisioning daemon can hold a product file
@@ -553,25 +600,31 @@
       <Custom Action="UnlockModelHostEngine" Before="RemoveFiles"
               Condition="(&amp;ModelHost=2) AND (!ModelHost=3) AND NOT UPGRADINGPRODUCTCODE AND NOT (AdminUser AND NOT ALLUSERS)" />
       <?endif?>
-      <?if $(var.LemonadeImage) = yes ?>
-      <Custom Action="UnlockLemonadeEngine" Before="RemoveFiles"
-              Condition="(&amp;LemonadeImage=2) AND (!LemonadeImage=3) AND NOT UPGRADINGPRODUCTCODE AND NOT (AdminUser AND NOT ALLUSERS)" />
-      <?endif?>
       <!-- A feature-add maintenance transaction already owns this host. Its
            rollback must never unregister the existing machine supervisor. -->
-      <Custom Action="RollbackSupervisor" After="InstallFiles"
+      <Custom Action="VerifyMachinePrograms" After="InstallFiles"
+              Condition="ALLUSERS AND WIX_UPGRADE_DETECTED AND NOT REMOVE" />
+      <Custom Action="VerifyUserPrograms" After="VerifyMachinePrograms"
+              Condition="NOT ALLUSERS AND WIX_UPGRADE_DETECTED AND NOT REMOVE" />
+      <Custom Action="RollbackSupervisor" After="VerifyUserPrograms"
               Condition="ALLUSERS AND NOT Installed AND NOT (REMOVE=&quot;ALL&quot;) AND NOT WIX_UPGRADE_DETECTED" />
       <Custom Action="RegisterSupervisor" After="RollbackSupervisor"
               Condition="ALLUSERS AND NOT Installed AND NOT (REMOVE=&quot;ALL&quot;) AND NOT WIX_UPGRADE_DETECTED" />
-      <!-- TEMPORARY EXCEPTION: the sandbox root entries; see the actions.
-           Privileged as well as ALLUSERS: an elevated transaction is the one
-           that can write C:\ and the profiles folder. -->
+      <!-- The sandbox root entries; see the actions. Privileged as well as
+           ALLUSERS: an elevated transaction is the one that can write C:\
+           and the profiles folder. -->
       <Custom Action="RollbackSandboxRoots" After="RegisterSupervisor"
               Condition="ALLUSERS AND Privileged AND NOT Installed AND NOT (REMOVE=&quot;ALL&quot;) AND NOT WIX_UPGRADE_DETECTED" />
       <Custom Action="GrantSandboxRoots" After="RollbackSandboxRoots"
               Condition="ALLUSERS AND Privileged AND NOT (REMOVE=&quot;ALL&quot;)" />
       <Custom Action="RevokeSandboxRoots" Before="RemoveFiles"
               Condition="ALLUSERS AND Privileged AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RemoveAccountSandboxes" Before="RevokeSandboxRoots"
+              Condition="ALLUSERS AND Privileged AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RemoveSandboxRecords" After="RevokeSandboxRoots"
+              Condition="ALLUSERS AND Privileged AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RepairMachineFolder" Before="CreateFolders"
+              Condition="ALLUSERS AND Privileged AND NOT (REMOVE=&quot;ALL&quot;)" />
       <Custom Action="RemoveLeftoverSandboxes" Before="RemoveFiles"
               Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND NOT (AdminUser AND NOT ALLUSERS)" />
       <Custom Action="RemoveUserLogin" Before="RemoveFiles"
@@ -840,12 +893,20 @@
          written the way the Panel's and the MCP gateway's are, and the same
          removal rule applies: taking the feature away takes modelhostd with
          it, and any declaration that command wrote afterward is the
-         runtime's own state to keep or drop. -->
+         runtime's own state to keep or drop. residencyd, model residency,
+         lends model memory to modelhostd and pytorchd beside it; its own
+         gate, Residency, leaves it out of a build that has no source or
+         binary for it while modelhostd stays. -->
     <?if $(var.ModelHost) = yes ?>
     <ComponentGroup Id="ModelHostFiles" Directory="ToolsFolder">
       <Component>
         <File Id="modelhostd.exe" Source="payload/tools/modelhostd.exe" KeyPath="yes" />
       </Component>
+      <?if $(var.Residency) = yes ?>
+      <Component>
+        <File Id="residencyd.exe" Source="payload/tools/residencyd.exe" KeyPath="yes" />
+      </Component>
+      <?endif?>
       <?if $(var.ModelHostEngine) = yes ?>
       <Component Directory="EnginesFolder">
         <File Id="modelhost.b10825.archive" Source="payload/tools/engines/llama-b10825-oa-win-vulkan-x64.zip" KeyPath="yes" />
@@ -876,33 +937,6 @@
       <Component Id="ModelHostMarkerPredecessor" Guid="13905645-2D4B-4ADA-89BF-0A12F6ABA2C2" Condition="WIX_UPGRADE_DETECTED">
         <RegistryValue Root="HKMU" Key="Software\OpenAbstractions\Abstraction\ModelHost"
                        Name="installed" Type="integer" Value="1" KeyPath="yes" />
-      </Component>
-    </ComponentGroup>
-    <?endif?>
-
-    <!-- The image provider reads each account's reviewed selection when the
-         runtime starts it on demand. The engine and model are separate Panel
-         setup effects; MSI installs neither and launches neither. -->
-    <?if $(var.LemonadeImage) = yes ?>
-    <ComponentGroup Id="LemonadeImageFiles">
-      <Component Directory="ToolsFolder">
-        <File Id="lemonaded.exe" Source="payload/tools/lemonaded.exe" KeyPath="yes" />
-      </Component>
-      <Component Directory="DeclarationsFolder">
-        <File Id="declaration.lemonade_image.json" Source="payload/tools/declarations/lemonade-image.json" KeyPath="yes" />
-      </Component>
-    </ComponentGroup>
-    <?endif?>
-
-    <!-- The x64 provider alone. Its 1.7 GB runtime input package is a
-         separate release component Setup downloads through the job service
-         only when its picture plan selects this engine; Setup then prepares
-         the component and writes the declaration after the model approval.
-         Installation starts no interpreter or engine. -->
-    <?if $(var.PyTorchImage) = yes ?>
-    <ComponentGroup Id="PyTorchImageFiles">
-      <Component Directory="ToolsFolder">
-        <File Id="pytorchd.exe" Source="payload/tools/pytorchd.exe" KeyPath="yes" />
       </Component>
     </ComponentGroup>
     <?endif?>
@@ -1012,21 +1046,6 @@
     </Feature>
     <?endif?>
 
-    <?if $(var.LemonadeImage) = yes ?>
-    <Feature Id="LemonadeImage" Level="1" AllowAdvertise="no"
-             Title="Pictures on AMD graphics"
-             Description="Makes pictures with your AMD graphics card.">
-      <ComponentGroupRef Id="LemonadeImageFiles" />
-    </Feature>
-    <?endif?>
-
-    <?if $(var.PyTorchImage) = yes ?>
-    <Feature Id="PyTorchImage" Level="1" AllowAdvertise="no" Title="PyTorch local pictures"
-             Description="Adds the PyTorch provider on Windows x64. Setup downloads its reviewed interpreter, wheel and source package and prepares the engine after you choose a model. Installing this feature starts no engine and downloads nothing.">
-      <ComponentGroupRef Id="PyTorchImageFiles" />
-    </Feature>
-    <?endif?>
-
     <?if $(var.McpGateway) = yes ?>
     <Feature Id="McpGateway" Level="1" AllowAdvertise="no"
              Title="Assistant connection (MCP)"
@@ -1034,19 +1053,6 @@
       <ComponentGroupRef Id="McpGatewayFiles" />
     </Feature>
     <?endif?>
-
-    <!-- The NAS download provider's feature name, held and installing nothing.
-         The NAS delegator is a tier inside the download layer
-         (abstraction-download/go/nas): the runtime writes a job record into a
-         share a jobd over there is watching, and there is no separate program
-         on this machine to install. Level 0 keeps it out of the feature list
-         and out of every install, so nobody ticks a box that does nothing.
-         When that provider becomes a program, its components come here and its
-         level becomes 1000 — off unless chosen, because it writes into a share
-         and needs configuring. -->
-    <Feature Id="NasDownload" Level="0" Display="0" AllowAdvertise="no"
-             Title="NAS downloads"
-             Description="Reserved. The NAS delegator ships inside the runtime today and installs no program of its own." />
 
     <ui:WixUI Id="WixUI_Advanced" />
     <WixVariable Id="WixUILicenseRtf" Value="license.rtf" />

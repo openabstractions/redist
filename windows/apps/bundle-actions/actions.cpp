@@ -2,9 +2,11 @@
 // Their copyright and reciprocal license are retained under wix5/.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <ktmw32.h>
 #include <msi.h>
 #include <unknwn.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <commctrl.h>
 #include <objbase.h>
 #include <wchar.h>
@@ -17,26 +19,35 @@
 // TaskDialogIndirect belongs to Common Controls 6. Carry the dependency in
 // this BA extension so its modal UI has the same activation context as Setup.
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+#pragma comment(lib, "KtmW32.lib")
 
 struct OA_ACTIONS_CONTEXT {
     IBootstrapperEngine* engine; LONG invalid; BOOL supplied[16];
     BOOTSTRAPPER_FEATURE_STATE coreFeatures[OA_BUNDLE_CORE_FEATURE_COUNT];
     BOOTSTRAPPER_PACKAGE_STATE coreState, coreDetected;
     BOOTSTRAPPER_REQUEST_STATE coreRequest;
-    BOOTSTRAPPER_ACTION action;
-    BOOL corePlanned, relatedAmbiguous, coreUpgrade;
+    BOOTSTRAPPER_ACTION action, commandAction;
+    BOOTSTRAPPER_DISPLAY display;
+    BOOL corePlanned, relatedAmbiguous, coreUpgrade, pictureUpgradeNotice;
     WCHAR relatedProduct[39];
     WCHAR appRelatedProduct[16][39], appRelatedUpgrade[16][39];
     WCHAR plannedBundles[16][39]; SIZE_T plannedBundleCount;
     WCHAR cachedUpgrades[16][39]; SIZE_T cachedUpgradeCount;
+    WCHAR orphanedSetups[16][39]; SIZE_T orphanedSetupCount;
     WCHAR appRelatedVersion[16][32];
     BOOL migrateApp[16], appMissing[16];
     BOOL (*dependencyRegistered)(LPCWSTR, LPCWSTR, LPCWSTR);
     HWND openBox, packageText, progressBar;
+    HWND repairInstalledButton, stockRepairButton;
+    WORD stockRepairId;
+    LONG repairFromInstallPosted;
+    BOOL repairFromInstallPlan;
+    LONG repairAvailable;
     BOOL checkingCore;
     WCHAR packageName[256];
     HANDLE maintenanceProcess, personShell;
     BOOL maintenanceActive, maintenanceDeferred, maintenanceUnobserved;
+    WCHAR finishChain[33];
 };
 static PVOID volatile context;
 
@@ -163,6 +174,23 @@ static HANDLE installingPersonShell()
     return NULL;
 }
 
+static BOOL recordPendingKept(OA_ACTIONS_CONTEXT* current)
+{
+    if (wcslen(current->finishChain) != 32) return FALSE;
+    WCHAR value[64] = {}, line[160] = {};
+    if (swprintf_s(value, L"pending-kept:%ls", current->finishChain) <= 0 ||
+        swprintf_s(line, L"OpenAbstractions: Finish integration pending-kept, chain %ls.", current->finishChain) <= 0) return FALSE;
+    // This is a read-only observation request in Setup's own account. Use
+    // the hive root directly so an elevated path never follows a user key.
+    if (RegSetValueExW(HKEY_CURRENT_USER, L"OpenAbstractionsFinishIntegration", 0, REG_SZ,
+        reinterpret_cast<const BYTE*>(value), static_cast<DWORD>((wcslen(value) + 1) * sizeof(WCHAR))) != ERROR_SUCCESS) {
+        current->engine->Log(BOOTSTRAPPER_LOG_LEVEL_ERROR, L"OpenAbstractions: unable to retain Finish integration pending-kept.");
+        return FALSE;
+    }
+    current->engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, line);
+    return TRUE;
+}
+
 static BOOL startMaintenance(OA_ACTIONS_CONTEXT* current, BOOL defer)
 {
     // The calling BA has proved its ordinary interactive primary token, or it
@@ -171,8 +199,9 @@ static BOOL startMaintenance(OA_ACTIONS_CONTEXT* current, BOOL defer)
     // our direct child, including when the helper exits before the dialog opens.
     LPCWSTR argument = defer ? L"--maintain-desktop-integration=defer" : L"--maintain-desktop-integration=apply";
     WCHAR target[1024], command[1280];
-    if (!formattedVariable(current->engine, L"LaunchTarget", target, ARRAYSIZE(target)) || !target[0] ||
-        swprintf_s(command, L"\"%ls\" %ls", target, argument) <= 0) return FALSE;
+    if (wcslen(current->finishChain) != 32 ||
+        !formattedVariable(current->engine, L"LaunchTarget", target, ARRAYSIZE(target)) || !target[0] ||
+        swprintf_s(command, L"\"%ls\" %ls %ls", target, argument, current->finishChain) <= 0) return FALSE;
     STARTUPINFOEXW startup = {};
     startup.StartupInfo.cb = sizeof(startup.StartupInfo);
     DWORD flags = 0;
@@ -212,6 +241,11 @@ static BOOL startMaintenance(OA_ACTIONS_CONTEXT* current, BOOL defer)
     }
     current->maintenanceProcess = child.hProcess;
     current->maintenanceDeferred = defer;
+    WCHAR evidence[128] = {};
+    if (swprintf_s(evidence, L"OpenAbstractions: Finish maintenance process %lu, chain %ls.",
+        child.dwProcessId, current->finishChain) > 0) {
+        current->engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, evidence);
+    }
     return TRUE;
 }
 
@@ -271,12 +305,7 @@ static BOOL finishMaintenance(OA_ACTIONS_CONTEXT* current, HWND window)
         if (elevated && !current->maintenanceProcess) {
             if (current->personShell) CloseHandle(current->personShell);
             current->personShell = installingPersonShell();
-            if (!current->personShell) {
-                current->engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, L"OpenAbstractions: desktop integration needs the installing person's Settings.");
-                MessageBoxW(window, L"Open OpenAbstractions to finish updating OpenCode.",
-                    L"OpenAbstractions Setup", MB_OK | MB_ICONINFORMATION);
-                return TRUE;
-            }
+            if (!current->personShell) return recordPendingKept(current);
             current->engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, L"OpenAbstractions: elevated Setup updates desktop integration as the installing person.");
         } else if (!elevated && current->personShell) {
             CloseHandle(current->personShell);
@@ -367,6 +396,20 @@ static BOOTSTRAPPER_FEATURE_STATE relatedFeature(LPCWSTR product, LPCWSTR featur
     }
 }
 
+// These features belong to the prior core's MSI. An explicitly absent
+// feature can still belong to that core. An unregistered feature or an
+// unreadable state supplies no evidence. This does not read engine use.
+static BOOL priorCoreCanCarryPictureEngines(LPCWSTR product)
+{
+    const LPCWSTR features[] = {L"LemonadeImage", L"PyTorchImage"};
+    for (LPCWSTR feature : features) {
+        BOOL featureNotRegistered = FALSE;
+        BOOTSTRAPPER_FEATURE_STATE state = relatedFeature(product, feature, &featureNotRegistered);
+        if (!featureNotRegistered && state != BOOTSTRAPPER_FEATURE_STATE_UNKNOWN) return TRUE;
+    }
+    return FALSE;
+}
+
 static const OA_BUNDLE_APP* appForPackage(LPCWSTR id, BOOL integrationOnly)
 {
     if (!id) return NULL;
@@ -374,11 +417,6 @@ static const OA_BUNDLE_APP* appForPackage(LPCWSTR id, BOOL integrationOnly)
         for (SIZE_T role = 0; role < (integrationOnly ? 1u : 4u); ++role)
             if (0 == wcscmp(id, OA_BUNDLE_APPS[i].packages[role])) return &OA_BUNDLE_APPS[i];
     return NULL;
-}
-
-static BOOL catalogOnly(const OA_BUNDLE_APP* app)
-{
-    return OA_BUNDLE_OPENCODE_CATALOG_ONLY && !wcscmp(app->variable, L"InstallApp_opencode");
 }
 
 static BOOL msiGuid(LPCWSTR value)
@@ -390,6 +428,110 @@ static BOOL msiGuid(LPCWSTR value)
                    (value[i] >= L'a' && value[i] <= L'f'))) return FALSE;
     }
     return TRUE;
+}
+
+static BOOL registrationStringEquals(HKEY key, LPCWSTR value, DWORD type, LPCWSTR expected)
+{
+    WCHAR data[128];
+    DWORD size = sizeof(data);
+    const size_t expectedSize = (wcslen(expected) + (type == RRF_RT_REG_MULTI_SZ ? 2 : 1)) * sizeof(WCHAR);
+    return RegGetValueW(key, NULL, value, type | RRF_NOEXPAND, NULL, data, &size) == ERROR_SUCCESS &&
+        size == expectedSize && !_wcsicmp(data, expected);
+}
+
+// Burn detects 0.8.0 preview registrations in either scope, but can only
+// plan uninstall for a cached bundle. Retire the observed per-user orphan
+// after a successful core install. Probe only its local cache directory;
+// preserve registrations with a directory present or an uncertain result.
+static BOOL orphanedSetup(HKEY key, LPCWSTR bundleId, WCHAR (&directory)[MAX_PATH])
+{
+    DWORD size = 0;
+    if (!registrationStringEquals(key, L"DisplayName", RRF_RT_REG_SZ, L"OpenAbstractions Setup") ||
+        !registrationStringEquals(key, L"Publisher", RRF_RT_REG_SZ, L"OpenAbstractions") ||
+        !registrationStringEquals(key, L"DisplayVersion", RRF_RT_REG_SZ, L"0.8.0") ||
+        !registrationStringEquals(key, L"BundleVersion", RRF_RT_REG_SZ, L"0.8.0") ||
+        !registrationStringEquals(key, L"BundleProviderKey", RRF_RT_REG_SZ, bundleId) ||
+        !registrationStringEquals(key, L"BundleUpgradeCode", RRF_RT_REG_MULTI_SZ, L"{5C2E44B1-6F0B-4D7E-9B1F-2E7A0C3D9A41}") ||
+        RegGetValueW(key, NULL, L"WindowsInstaller", RRF_RT_ANY, NULL, NULL, &size) != ERROR_FILE_NOT_FOUND)
+        return FALSE;
+
+    WCHAR appData[MAX_PATH], cache[MAX_PATH];
+    size = sizeof(cache);
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA | CSIDL_FLAG_DONT_VERIFY, NULL, SHGFP_TYPE_CURRENT, appData)) ||
+        _snwprintf_s(directory, _TRUNCATE, L"%ls\\Package Cache\\%ls", appData, bundleId) <= 0 ||
+        RegGetValueW(key, NULL, L"BundleCachePath", RRF_RT_REG_SZ | RRF_NOEXPAND, NULL, cache, &size) != ERROR_SUCCESS)
+        return FALSE;
+
+    const size_t prefix = wcslen(directory);
+    if (_wcsnicmp(cache, directory, prefix) || cache[prefix] != L'\\') return FALSE;
+    LPCWSTR leaf = cache + prefix + 1;
+    const size_t leafLength = wcslen(leaf);
+    return leafLength > 4 && !wcspbrk(leaf, L"\\/:") && !_wcsicmp(leaf + leafLength - 4, L".exe");
+}
+
+static BOOL cacheDirectoryMissing(LPCWSTR directory)
+{
+    if (GetFileAttributesW(directory) != INVALID_FILE_ATTRIBUTES) return FALSE;
+    const DWORD error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+}
+
+static LSTATUS stageOrphanedSetupRemoval(HKEY registration, LPCWSTR key, LPCWSTR bundleId, HANDLE transaction, WCHAR (&directory)[MAX_PATH])
+{
+    if (!orphanedSetup(registration, bundleId, directory) || !cacheDirectoryMissing(directory)) return ERROR_NOT_FOUND;
+
+    // The old registration may contain Burn's Variables leaf. Preserve other
+    // shapes and stage both deletions in the checked key's transaction.
+    WCHAR child[16];
+    DWORD size = ARRAYSIZE(child);
+    LSTATUS result = RegEnumKeyExW(registration, 0, child, &size, NULL, NULL, NULL, NULL);
+    if (result == ERROR_SUCCESS && !_wcsicmp(child, L"Variables")) {
+        size = ARRAYSIZE(child);
+        if (RegEnumKeyExW(registration, 1, child, &size, NULL, NULL, NULL, NULL) != ERROR_NO_MORE_ITEMS) return ERROR_NOT_FOUND;
+        result = RegDeleteKeyTransactedW(registration, L"Variables", KEY_WOW64_64KEY, 0, transaction, NULL);
+        if (result != ERROR_SUCCESS) return result;
+    } else if (result != ERROR_NO_MORE_ITEMS) return ERROR_NOT_FOUND;
+
+    return RegDeleteKeyTransactedW(HKEY_CURRENT_USER, key, KEY_WOW64_64KEY, 0, transaction, NULL);
+}
+
+static LSTATUS retireOrphanedSetup(LPCWSTR bundleId)
+{
+    WCHAR key[128];
+    if (swprintf_s(key, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\%ls", bundleId) <= 0) return ERROR_NOT_FOUND;
+    HANDLE transaction = CreateTransaction(NULL, NULL, 0, 0, 0, 0, NULL);
+    if (transaction == INVALID_HANDLE_VALUE) return GetLastError();
+    HKEY registration = NULL;
+    WCHAR directory[MAX_PATH];
+    LSTATUS result = RegOpenKeyTransactedW(HKEY_CURRENT_USER, key, REG_OPTION_OPEN_LINK,
+        KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | DELETE | KEY_WOW64_64KEY, &registration, transaction, NULL);
+    if (result == ERROR_SUCCESS) {
+        result = stageOrphanedSetupRemoval(registration, key, bundleId, transaction, directory);
+        const LSTATUS closed = RegCloseKey(registration);
+        if (result == ERROR_SUCCESS) result = closed;
+    }
+    // A concurrent cache restore can happen independently of the registry.
+    if (result == ERROR_SUCCESS) {
+        if (!cacheDirectoryMissing(directory)) result = ERROR_NOT_FOUND;
+        else if (!CommitTransaction(transaction)) result = GetLastError();
+    }
+    // Closing the only transaction handle rolls back an uncommitted removal.
+    CloseHandle(transaction);
+    return result;
+}
+
+static void retireOrphanedSetups(OA_ACTIONS_CONTEXT* current)
+{
+    for (SIZE_T i = 0; i < current->orphanedSetupCount; ++i) {
+        const LSTATUS result = retireOrphanedSetup(current->orphanedSetups[i]);
+        if (result == ERROR_SUCCESS) {
+            current->engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, L"OpenAbstractions: removed an orphaned per-user Setup 0.8.0 registration.");
+        } else if (result != ERROR_FILE_NOT_FOUND && result != ERROR_NOT_FOUND) {
+            WCHAR line[192];
+            swprintf_s(line, L"OpenAbstractions: could not remove an orphaned per-user Setup 0.8.0 registration (Windows error %ld).", result);
+            current->engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, line);
+        }
+    }
 }
 
 // A package that finds files in use logs which programs hold them and how
@@ -498,51 +640,41 @@ static void endCoreCheck(OA_ACTIONS_CONTEXT* current)
     current->engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, L"OpenAbstractions: Windows Installer started the core package.");
 }
 
-// Setup installs the core per machine (install-scope ruling C, 2026-11-22).
-// Windows Installer upgrades within one installation context only, so a
-// per-user core of this account would stay installed beside the new
-// per-machine core. Before the chain executes, Setup removes each per-user
-// core of this account with no window. That removal deletes the per-user
-// program folder (%LOCALAPPDATA%\Programs\OpenAbstractions) and its start
-// entries; the account's state under %LOCALAPPDATA%\openabstractions and
-// %APPDATA% stays. A failed removal stops Setup before anything changes.
+// Question 74 holds the per-user migration until it preserves the account's
+// app pointers and active sandboxes. Check before planning and before any
+// chain execution that installs a machine core.
 static const WCHAR OA_CORE_UPGRADE_CODE[] = L"{CEEF6550-5E44-4E83-8E18-A855C9D941CA}";
 
-static BOOL userCoreInstalled(LPCWSTR product)
+static HRESULT reportCoreScopeRefusal(OA_ACTIONS_CONTEXT* current, UINT result, LPCWSTR text)
 {
-    WCHAR state[8] = {};
-    DWORD size = ARRAYSIZE(state);
-    return MsiGetProductInfoExW(product, NULL, MSIINSTALLCONTEXT_USERUNMANAGED, INSTALLPROPERTY_PRODUCTSTATE,
-        state, &size) == ERROR_SUCCESS && !wcscmp(state, L"5");
+    current->engine->Log(BOOTSTRAPPER_LOG_LEVEL_ERROR, text);
+    if (current->display == BOOTSTRAPPER_DISPLAY_FULL) {
+        HWND owner = current->progressBar ? GetAncestor(current->progressBar, GA_ROOT) : NULL;
+        MessageBoxW(owner, text, L"OpenAbstractions Setup", MB_OK | MB_ICONERROR);
+    }
+    return HRESULT_FROM_WIN32(result);
 }
 
-static HRESULT removeUserCores(IBootstrapperEngine* engine)
+static HRESULT checkPerUserCore(OA_ACTIONS_CONTEXT* current)
 {
-    WCHAR found[8][39] = {};
-    SIZE_T count = 0;
+    constexpr LPCWSTR unknown = L"Setup cannot verify whether a per-user copy of OpenAbstractions is installed.";
+    constexpr MSIINSTALLCONTEXT contexts[] = {MSIINSTALLCONTEXT_USERMANAGED, MSIINSTALLCONTEXT_USERUNMANAGED};
     for (DWORD index = 0; ; ++index) {
         WCHAR product[39] = {};
         UINT result = MsiEnumRelatedProductsW(OA_CORE_UPGRADE_CODE, 0, index, product);
-        if (result == ERROR_NO_MORE_ITEMS) break;
-        if (result != ERROR_SUCCESS) return HRESULT_FROM_WIN32(result);
-        if (!msiGuid(product) || !userCoreInstalled(product)) continue;
-        if (count == ARRAYSIZE(found)) return E_UNEXPECTED;
-        wcscpy_s(found[count++], product);
-    }
-    for (SIZE_T i = 0; i < count; ++i) {
-        WCHAR line[200];
-        if (swprintf_s(line, L"OpenAbstractions: removing this account's per-user OpenAbstractions %ls before the per-machine install.", found[i]) > 0)
-            engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, line);
-        INSTALLUILEVEL previous = MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
-        UINT result = MsiConfigureProductExW(found[i], INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT, L"REBOOT=ReallySuppress");
-        MsiSetInternalUI(previous, NULL);
-        if ((result != ERROR_SUCCESS && result != ERROR_SUCCESS_REBOOT_REQUIRED) || userCoreInstalled(found[i])) {
-            if (swprintf_s(line, L"OpenAbstractions: the per-user OpenAbstractions %ls stays installed (Windows Installer %u); Setup changed nothing.", found[i], result) > 0)
-                engine->Log(BOOTSTRAPPER_LOG_LEVEL_ERROR, line);
-            return HRESULT_FROM_WIN32(result == ERROR_SUCCESS || result == ERROR_SUCCESS_REBOOT_REQUIRED ? ERROR_INSTALL_FAILURE : result);
+        if (result == ERROR_NO_MORE_ITEMS) return S_OK;
+        if (result != ERROR_SUCCESS) return reportCoreScopeRefusal(current, result, unknown);
+        if (!msiGuid(product)) return reportCoreScopeRefusal(current, ERROR_INVALID_DATA, unknown);
+        for (auto scope : contexts) {
+            WCHAR state[8] = {};
+            DWORD size = ARRAYSIZE(state);
+            result = MsiGetProductInfoExW(product, NULL, scope, INSTALLPROPERTY_PRODUCTSTATE, state, &size);
+            if (result == ERROR_UNKNOWN_PRODUCT) continue;
+            if (result != ERROR_SUCCESS) return reportCoreScopeRefusal(current, result, unknown);
+            return reportCoreScopeRefusal(current, ERROR_PRODUCT_VERSION,
+                L"This update cannot continue while a per-user copy of OpenAbstractions is installed.");
         }
     }
-    return S_OK;
 }
 
 static BOOL registeredDependency(LPCWSTR product, LPCWSTR version, LPCWSTR bundle)
@@ -555,11 +687,77 @@ static BOOL registeredDependency(LPCWSTR product, LPCWSTR version, LPCWSTR bundl
     return TRUE;
 }
 
+static HRESULT publishCoreRepair(OA_ACTIONS_CONTEXT* current)
+{
+    // The pinned Burn MsiEngineDetectPackage matches ProductCode and version
+    // in the MSI's authored per-machine context before reporting PRESENT.
+    const LONG available = current->coreDetected == BOOTSTRAPPER_PACKAGE_STATE_PRESENT;
+    HRESULT hr = current->engine->SetVariableNumeric(OA_CORE_INSTALLED, available);
+    InterlockedExchange(&current->repairAvailable, SUCCEEDED(hr) ? available : 0);
+    return hr;
+}
+
+static BOOL coreCanRepair(OA_ACTIONS_CONTEXT* current)
+{
+    return InterlockedCompareExchange(&current->repairAvailable, 0, 0) != 0;
+}
+
+static LRESULT CALLBACK freshInstallVisibility(HWND control, UINT message, WPARAM wParam, LPARAM lParam,
+    UINT_PTR subclass, DWORD_PTR data)
+{
+    auto* current = reinterpret_cast<OA_ACTIONS_CONTEXT*>(data);
+    // WixStdBA changes these named controls with ShowWindow for page changes
+    // and as it updates the license controls. Suppress showing at that seam.
+    if (coreCanRepair(current)) {
+        if (message == WM_WINDOWPOSCHANGING) {
+            auto* position = reinterpret_cast<WINDOWPOS*>(lParam);
+            position->flags &= ~SWP_SHOWWINDOW;
+        } else if (message == WM_STYLECHANGING && static_cast<int>(wParam) == GWL_STYLE) {
+            auto* style = reinterpret_cast<STYLESTRUCT*>(lParam);
+            style->styleNew &= ~WS_VISIBLE;
+        }
+    }
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(control, freshInstallVisibility, subclass);
+    return DefSubclassProc(control, message, wParam, lParam);
+}
+
+static BOOL freshInstallControl(LPCWSTR name)
+{
+    return name && (!wcscmp(name, L"EulaHyperlink") || !wcscmp(name, L"EulaAcceptCheckbox") ||
+        !wcscmp(name, L"InstallButton") || !wcscmp(name, L"InstallUpdateButton"));
+}
+
+static void repairInstalledCore(OA_ACTIONS_CONTEXT* current, HWND source)
+{
+    const HWND stock = current->stockRepairButton;
+    if (!coreCanRepair(current) || InterlockedCompareExchange(&current->repairFromInstallPosted, 0, 0) || !source ||
+        source != current->repairInstalledButton || !IsWindowVisible(source) || !IsWindowEnabled(source) ||
+        GetDlgCtrlID(source) != OA_REPAIR_INSTALLED_BUTTON_ID || !stock || !current->stockRepairId ||
+        GetDlgCtrlID(stock) != current->stockRepairId) return;
+    const HWND owner = GetParent(stock);
+    WCHAR name[16] = {};
+    if (!owner || GetAncestor(source, GA_ROOT) != owner ||
+        GetWindowThreadProcessId(owner, NULL) != GetCurrentThreadId() ||
+        !GetClassNameW(owner, name, ARRAYSIZE(name)) || wcscmp(name, L"WixStdBA")) return;
+    // WiX maps WM_COMMAND's HWND to its loaded theme control, and the stock
+    // Repair callback owns Plan and Apply. Forward only to that control.
+    if (PostMessageW(owner, WM_COMMAND, MAKEWPARAM(current->stockRepairId, BN_CLICKED),
+        reinterpret_cast<LPARAM>(stock)))
+        InterlockedExchange(&current->repairFromInstallPosted, 1);
+}
+
 static HRESULT WINAPI actionsProc(BA_FUNCTIONS_MESSAGE message, const LPVOID args,
     LPVOID results, LPVOID value)
 {
     OA_ACTIONS_CONTEXT* current = static_cast<OA_ACTIONS_CONTEXT*>(value);
     if (!current || !args || !results) return E_INVALIDARG;
+    if (message == BA_FUNCTIONS_MESSAGE_ONAPPLYCOMPLETE) {
+        const auto* input = static_cast<const BA_ONAPPLYCOMPLETE_ARGS*>(args);
+        if (input->dwApiVersion == WIX_5_BOOTSTRAPPER_APPLICATION_API_VERSION && SUCCEEDED(input->hrStatus) &&
+            input->restart != BOOTSTRAPPER_APPLY_RESTART_INITIATED &&
+            current->corePlanned && current->action == BOOTSTRAPPER_ACTION_INSTALL) retireOrphanedSetups(current);
+        return S_OK;
+    }
     if (message == BA_FUNCTIONS_MESSAGE_ONEXECUTEPACKAGEBEGIN) {
         const BA_ONEXECUTEPACKAGEBEGIN_ARGS* input = static_cast<const BA_ONEXECUTEPACKAGEBEGIN_ARGS*>(args);
         if (input->dwApiVersion == WIX_5_BOOTSTRAPPER_APPLICATION_API_VERSION && input->fExecute &&
@@ -579,7 +777,7 @@ static HRESULT WINAPI actionsProc(BA_FUNCTIONS_MESSAGE message, const LPVOID arg
         if (input->dwApiVersion != WIX_5_BOOTSTRAPPER_APPLICATION_API_VERSION ||
             output->dwApiVersion != WIX_5_BOOTSTRAPPER_APPLICATION_API_VERSION) return E_INVALIDARG;
         if (output->fCancel || !current->corePlanned) return S_OK;
-        HRESULT hr = removeUserCores(current->engine);
+        HRESULT hr = checkPerUserCore(current);
         if (FAILED(hr)) output->fCancel = TRUE;
         return hr;
     }
@@ -597,6 +795,10 @@ static HRESULT WINAPI actionsProc(BA_FUNCTIONS_MESSAGE message, const LPVOID arg
         if (input->dwApiVersion != WIX_5_BOOTSTRAPPER_APPLICATION_API_VERSION ||
             output->dwApiVersion != WIX_5_BOOTSTRAPPER_APPLICATION_API_VERSION) return E_INVALIDARG;
         current->plannedBundleCount = 0;
+        current->finishChain[0] = 0;
+        // Only this extension's top-level maintenance button schedules the
+        // isolated Repair. The stock plan callback owns all other actions.
+        current->repairFromInstallPlan = InterlockedCompareExchange(&current->repairFromInstallPosted, 0, 0) != 0;
         ZeroMemory(current->migrateApp, sizeof(current->migrateApp));
         if (output->fCancel) return S_OK;
         GUID id = {}; WCHAR token[33] = {};
@@ -608,16 +810,30 @@ static HRESULT WINAPI actionsProc(BA_FUNCTIONS_MESSAGE message, const LPVOID arg
                 token[2*i] = hex[bytes[i] >> 4]; token[2*i+1] = hex[bytes[i] & 15];
             }
             hr = current->engine->SetVariableString(L"OAUpgradeChain", token, FALSE);
+            if (SUCCEEDED(hr)) wcscpy_s(current->finishChain, token);
         }
         if (FAILED(hr)) output->fCancel = TRUE;
         return hr;
+    }
+    if (message == BA_FUNCTIONS_MESSAGE_ONPLANFORWARDCOMPATIBLEBUNDLE && current->repairFromInstallPlan) {
+        const auto* input = static_cast<const BA_ONPLANFORWARDCOMPATIBLEBUNDLE_ARGS*>(args);
+        auto* output = static_cast<BA_ONPLANFORWARDCOMPATIBLEBUNDLE_RESULTS*>(results);
+        if (input->dwApiVersion != WIX_5_BOOTSTRAPPER_APPLICATION_API_VERSION ||
+            output->dwApiVersion != WIX_5_BOOTSTRAPPER_APPLICATION_API_VERSION) return E_INVALIDARG;
+        output->fIgnoreBundle = TRUE;
+        return S_OK;
     }
     if (message == BA_FUNCTIONS_MESSAGE_ONPLANRELATEDBUNDLE) {
         const BA_ONPLANRELATEDBUNDLE_ARGS* input = static_cast<const BA_ONPLANRELATEDBUNDLE_ARGS*>(args);
         BA_ONPLANRELATEDBUNDLE_RESULTS* output = static_cast<BA_ONPLANRELATEDBUNDLE_RESULTS*>(results);
         if (input->dwApiVersion != WIX_5_BOOTSTRAPPER_APPLICATION_API_VERSION ||
             output->dwApiVersion != WIX_5_BOOTSTRAPPER_APPLICATION_API_VERSION) return E_INVALIDARG;
-        if (output->fCancel || !msiGuid(input->wzBundleId)) return S_OK;
+        if (output->fCancel) return S_OK;
+        if (current->repairFromInstallPlan) {
+            output->requestedState = BOOTSTRAPPER_REQUEST_STATE_NONE;
+            return S_OK;
+        }
+        if (!msiGuid(input->wzBundleId)) return S_OK;
         // x64 Burn 5.0.2 reads related bundles from the 32-bit and the 64-bit
         // registry view. HKCU's Uninstall key is one key in both views, so
         // each earlier per-user Setup is detected and planned twice. Its
@@ -628,9 +844,16 @@ static HRESULT WINAPI actionsProc(BA_FUNCTIONS_MESSAGE message, const LPVOID arg
                 output->requestedState = BOOTSTRAPPER_REQUEST_STATE_NONE;
                 return S_OK;
             }
-        if (current->plannedBundleCount < ARRAYSIZE(current->plannedBundles) &&
-            !wcscpy_s(current->plannedBundles[current->plannedBundleCount], input->wzBundleId))
-            ++current->plannedBundleCount;
+        if (current->plannedBundleCount >= ARRAYSIZE(current->plannedBundles)) {
+            current->engine->Log(BOOTSTRAPPER_LOG_LEVEL_ERROR,
+                L"OpenAbstractions: the related Setup plan is full. Setup cannot safely plan another related bundle.");
+            output->fCancel = TRUE;
+            return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+        }
+        // msiGuid proved a 38-character identifier and its terminator.
+        memcpy(current->plannedBundles[current->plannedBundleCount], input->wzBundleId,
+            sizeof(current->plannedBundles[0]));
+        ++current->plannedBundleCount;
         if (output->requestedState == BOOTSTRAPPER_REQUEST_STATE_ABSENT)
             for (SIZE_T j = 0; j < current->cachedUpgradeCount; ++j)
                 if (!_wcsicmp(current->cachedUpgrades[j], input->wzBundleId))
@@ -665,6 +888,9 @@ static HRESULT WINAPI actionsProc(BA_FUNCTIONS_MESSAGE message, const LPVOID arg
         if (!input->wzName) return S_OK;
         if (!wcscmp(input->wzName, OA_OPEN_CHECKBOX)) { output->fProcessed = TRUE; output->wId = OA_OPEN_CHECKBOX_ID; }
         else if (!wcscmp(input->wzName, OA_FINISH_BUTTON)) { output->fProcessed = TRUE; output->wId = OA_FINISH_BUTTON_ID; }
+        else if (!wcscmp(input->wzName, OA_REPAIR_INSTALLED_BUTTON)) {
+            output->fProcessed = TRUE; output->wId = OA_REPAIR_INSTALLED_BUTTON_ID;
+        }
         return S_OK;
     }
     if (message == BA_FUNCTIONS_MESSAGE_ONTHEMECONTROLLOADED) {
@@ -678,6 +904,15 @@ static HRESULT WINAPI actionsProc(BA_FUNCTIONS_MESSAGE message, const LPVOID arg
             current->packageText = input->hWnd;
         } else if (input->wzName && !wcscmp(input->wzName, L"OverallCalculatedProgressbar")) {
             current->progressBar = input->hWnd;
+        } else if (input->wzName && !wcscmp(input->wzName, L"RepairButton")) {
+            current->stockRepairButton = input->hWnd;
+            current->stockRepairId = input->wId;
+        } else if (input->wId == OA_REPAIR_INSTALLED_BUTTON_ID) {
+            current->repairInstalledButton = input->hWnd;
+        } else if (OA_BUNDLE_CATALOG_MAINTENANCE && current->display == BOOTSTRAPPER_DISPLAY_FULL &&
+            freshInstallControl(input->wzName) &&
+            !SetWindowSubclass(input->hWnd, freshInstallVisibility, 1, reinterpret_cast<DWORD_PTR>(current))) {
+            return E_FAIL;
         }
         return S_OK;
     }
@@ -686,6 +921,9 @@ static HRESULT WINAPI actionsProc(BA_FUNCTIONS_MESSAGE message, const LPVOID arg
         BA_FUNCTIONS_ONTHEMECONTROLWMCOMMAND_RESULTS* output = static_cast<BA_FUNCTIONS_ONTHEMECONTROLWMCOMMAND_RESULTS*>(results);
         if (input->wId == OA_FINISH_BUTTON_ID && HIWORD(input->wParam) == BN_CLICKED) {
             finishSetup(current, input->hWnd);
+            output->fProcessed = TRUE; output->lResult = 0;
+        } else if (input->wId == OA_REPAIR_INSTALLED_BUTTON_ID && HIWORD(input->wParam) == BN_CLICKED) {
+            repairInstalledCore(current, input->hWnd);
             output->fProcessed = TRUE; output->lResult = 0;
         }
         return S_OK;
@@ -697,16 +935,42 @@ static HRESULT WINAPI actionsProc(BA_FUNCTIONS_MESSAGE message, const LPVOID arg
         ZeroMemory(current->appRelatedUpgrade, sizeof(current->appRelatedUpgrade));
         ZeroMemory(current->appRelatedVersion, sizeof(current->appRelatedVersion));
         current->cachedUpgradeCount = 0;
+        current->orphanedSetupCount = 0;
         ZeroMemory(current->appMissing, sizeof(current->appMissing));
         current->corePlanned = FALSE;
         current->coreUpgrade = FALSE;
         current->coreDetected = BOOTSTRAPPER_PACKAGE_STATE_UNKNOWN;
+        current->pictureUpgradeNotice = FALSE;
+        InterlockedExchange(&current->repairFromInstallPosted, 0);
+        current->repairFromInstallPlan = FALSE;
+        if (OA_BUNDLE_CATALOG_MAINTENANCE && current->display == BOOTSTRAPPER_DISPLAY_FULL)
+            return publishCoreRepair(current);
+    }
+    if (message == BA_FUNCTIONS_MESSAGE_ONDETECTCOMPLETE) {
+        const auto* input = static_cast<const BA_ONDETECTCOMPLETE_ARGS*>(args);
+        if (input->dwApiVersion != WIX_5_BOOTSTRAPPER_APPLICATION_API_VERSION) return E_INVALIDARG;
+        if (FAILED(input->hrStatus) && OA_BUNDLE_CATALOG_MAINTENANCE &&
+            current->display == BOOTSTRAPPER_DISPLAY_FULL) {
+            current->coreDetected = BOOTSTRAPPER_PACKAGE_STATE_UNKNOWN;
+            return publishCoreRepair(current);
+        }
+        if (SUCCEEDED(input->hrStatus) && current->pictureUpgradeNotice && current->display == BOOTSTRAPPER_DISPLAY_NONE)
+            current->engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, OA_PICTURE_UPGRADE_NOTICE);
+        return S_OK;
     }
     if (message == BA_FUNCTIONS_MESSAGE_ONDETECTRELATEDBUNDLE) {
         const BA_ONDETECTRELATEDBUNDLE_ARGS* input = static_cast<const BA_ONDETECTRELATEDBUNDLE_ARGS*>(args);
         if (input->dwApiVersion != WIX_5_BOOTSTRAPPER_APPLICATION_API_VERSION) return E_INVALIDARG;
-        if (input->relationType != BOOTSTRAPPER_RELATION_UPGRADE || input->fPerMachine ||
-            input->fMissingFromCache || !msiGuid(input->wzBundleId)) return S_OK;
+        if (input->relationType != BOOTSTRAPPER_RELATION_UPGRADE || input->fPerMachine || !msiGuid(input->wzBundleId)) return S_OK;
+        if (input->fMissingFromCache) {
+            if (!input->wzVersion || wcscmp(input->wzVersion, L"0.8.0")) return S_OK;
+            for (SIZE_T i = 0; i < current->orphanedSetupCount; ++i)
+                if (!_wcsicmp(current->orphanedSetups[i], input->wzBundleId)) return S_OK;
+            if (current->orphanedSetupCount < ARRAYSIZE(current->orphanedSetups) &&
+                !wcscpy_s(current->orphanedSetups[current->orphanedSetupCount], input->wzBundleId))
+                ++current->orphanedSetupCount;
+            return S_OK;
+        }
         for (SIZE_T i = 0; i < current->cachedUpgradeCount; ++i)
             if (!_wcsicmp(current->cachedUpgrades[i], input->wzBundleId)) return S_OK;
         if (current->cachedUpgradeCount < ARRAYSIZE(current->cachedUpgrades) &&
@@ -717,7 +981,7 @@ static HRESULT WINAPI actionsProc(BA_FUNCTIONS_MESSAGE message, const LPVOID arg
     if (message == BA_FUNCTIONS_MESSAGE_ONDETECTRELATEDMSIPACKAGE) {
         const BA_ONDETECTRELATEDMSIPACKAGE_ARGS* input = static_cast<const BA_ONDETECTRELATEDMSIPACKAGE_ARGS*>(args);
         const OA_BUNDLE_APP* app = appForPackage(input->wzPackageId, TRUE);
-        if (app && !catalogOnly(app)) {
+        if (app) {
             if (input->dwApiVersion != WIX_5_BOOTSTRAPPER_APPLICATION_API_VERSION) return E_INVALIDARG;
             if (input->operation != BOOTSTRAPPER_RELATED_OPERATION_MAJOR_UPGRADE) return S_OK;
             SIZE_T index = app - OA_BUNDLE_APPS;
@@ -784,10 +1048,22 @@ static HRESULT WINAPI actionsProc(BA_FUNCTIONS_MESSAGE message, const LPVOID arg
         if (input->wzPackageId && !wcscmp(input->wzPackageId, L"OpenAbstractions")) {
             if (input->dwApiVersion != WIX_5_BOOTSTRAPPER_APPLICATION_API_VERSION) return E_INVALIDARG;
             current->coreDetected = SUCCEEDED(input->hrStatus) ? input->state : BOOTSTRAPPER_PACKAGE_STATE_UNKNOWN;
+            if (OA_BUNDLE_CATALOG_MAINTENANCE) {
+                current->pictureUpgradeNotice = current->commandAction == BOOTSTRAPPER_ACTION_INSTALL &&
+                    current->coreDetected == BOOTSTRAPPER_PACKAGE_STATE_ABSENT && current->coreUpgrade &&
+                    !current->relatedAmbiguous && current->relatedProduct[0] &&
+                    priorCoreCanCarryPictureEngines(current->relatedProduct);
+                // Set these before WixStdBA displays the page on DetectComplete.
+                if (current->display == BOOTSTRAPPER_DISPLAY_FULL) {
+                    HRESULT hr = publishCoreRepair(current);
+                    if (FAILED(hr)) return hr;
+                    current->engine->SetVariableNumeric(OA_PICTURE_UPGRADE_VARIABLE, current->pictureUpgradeNotice ? 1 : 0);
+                }
+            }
             return S_OK;
         }
         const OA_BUNDLE_APP* app = appForPackage(input->wzPackageId, TRUE);
-        if (!app || catalogOnly(app)) return S_OK;
+        if (!app) return S_OK;
         if (input->dwApiVersion != WIX_5_BOOTSTRAPPER_APPLICATION_API_VERSION || FAILED(input->hrStatus) ||
             (input->state != BOOTSTRAPPER_PACKAGE_STATE_ABSENT && input->state != BOOTSTRAPPER_PACKAGE_STATE_PRESENT))
             InterlockedExchange(&current->invalid, 1);
@@ -805,6 +1081,12 @@ static HRESULT WINAPI actionsProc(BA_FUNCTIONS_MESSAGE message, const LPVOID arg
     {
         const BA_ONPLANPACKAGEBEGIN_ARGS* input = static_cast<const BA_ONPLANPACKAGEBEGIN_ARGS*>(args);
         BA_ONPLANPACKAGEBEGIN_RESULTS* output = static_cast<BA_ONPLANPACKAGEBEGIN_RESULTS*>(results);
+        if (current->repairFromInstallPlan && (!input->wzPackageId || wcscmp(input->wzPackageId, L"OpenAbstractions"))) {
+            if (input->dwApiVersion != WIX_5_BOOTSTRAPPER_APPLICATION_API_VERSION ||
+                output->dwApiVersion != WIX_5_BOOTSTRAPPER_APPLICATION_API_VERSION) return E_INVALIDARG;
+            if (!output->fCancel) output->requestedState = BOOTSTRAPPER_REQUEST_STATE_NONE;
+            return S_OK;
+        }
         if (input->wzPackageId && !wcscmp(input->wzPackageId, L"OpenAbstractions")) {
             // Every install or modify plans the core's features, so an upgrade
             // over a core that lacked an always-installed feature adds it.
@@ -814,9 +1096,22 @@ static HRESULT WINAPI actionsProc(BA_FUNCTIONS_MESSAGE message, const LPVOID arg
             LONGLONG action = BOOTSTRAPPER_ACTION_UNKNOWN;
             HRESULT hr = current->engine->GetVariableNumeric(L"WixBundleAction", &action);
             if (FAILED(hr)) { output->fCancel = TRUE; return hr; }
+            if (current->repairFromInstallPlan && (action != BOOTSTRAPPER_ACTION_REPAIR ||
+                input->state != BOOTSTRAPPER_PACKAGE_STATE_PRESENT || output->requestedState != BOOTSTRAPPER_REQUEST_STATE_REPAIR)) {
+                output->fCancel = TRUE;
+                return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+            }
             current->action = static_cast<BOOTSTRAPPER_ACTION>(action); current->coreState = input->state;
             current->coreRequest = output->requestedState;
             current->corePlanned = (action == BOOTSTRAPPER_ACTION_INSTALL || action == BOOTSTRAPPER_ACTION_MODIFY) && output->requestedState == BOOTSTRAPPER_REQUEST_STATE_PRESENT;
+            if (current->corePlanned) {
+                hr = checkPerUserCore(current);
+                if (FAILED(hr)) {
+                    current->corePlanned = FALSE;
+                    output->fCancel = TRUE;
+                    return hr;
+                }
+            }
             return S_OK;
         }
         if (input->wzPackageId && !wcscmp(input->wzPackageId, L"BeginCoreUpgrade")) {
@@ -834,14 +1129,6 @@ static HRESULT WINAPI actionsProc(BA_FUNCTIONS_MESSAGE message, const LPVOID arg
         if (input->dwApiVersion != WIX_5_BOOTSTRAPPER_APPLICATION_API_VERSION ||
             output->dwApiVersion != WIX_5_BOOTSTRAPPER_APPLICATION_API_VERSION) return E_INVALIDARG;
         if (output->fCancel) return S_OK;
-        if (catalogOnly(app)) {
-            if (input->installCondition != BOOTSTRAPPER_PACKAGE_CONDITION_FALSE) {
-                output->fCancel = TRUE;
-                return E_INVALIDARG;
-            }
-            output->requestedState = BOOTSTRAPPER_REQUEST_STATE_NONE;
-            return S_OK;
-        }
         LONGLONG action = BOOTSTRAPPER_ACTION_UNKNOWN;
         // OnPlanBegin precedes PlanSetVariables. Read this during package planning.
         HRESULT hr = current->engine->GetVariableNumeric(L"WixBundleAction", &action);
@@ -898,6 +1185,8 @@ extern "C" __declspec(dllexport) HRESULT WINAPI BAFunctionsCreate(
         }
         LocalFree(tokens);
     }
+    created->commandAction = args->pCommand->action;
+    created->display = args->pCommand->display;
     created->engine = args->pEngine; created->engine->AddRef();
     if (InterlockedCompareExchangePointer(&context, created, NULL))
     {

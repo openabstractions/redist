@@ -84,10 +84,6 @@ retired_default_host() {
 # com.openabstractions.jobd (docs/REMOVED.md). preinstall booted that label out.
 # Its plist would start a second runtime at the next login, so each retired
 # file the predecessor's MANIFEST lists is removed before the new ledger exists.
-# 0.3.0 also installed the localstores and modelhost features; native providers
-# are not available on macOS in 0.4.0 (their caller check needs an XPC
-# endpoint), and a declaration left behind would name a provider that stops at
-# startup.
 if [ -f "$share/MANIFEST" ]; then
     check_existing_dir "$bin/declarations"
     for name in comfyui lemonade lmstudio ollama; do
@@ -104,8 +100,7 @@ if [ -f "$share/MANIFEST" ]; then
         fi
     done
     for retired in "$agents/com.openabstractions.jobd.plist" "$share/com.openabstractions.jobd.plist" \
-        "$bin/jobd" "$bin/dl" "$bin/jobctl" \
-        "$bin/inventoryd" "$bin/declarations/local-stores.json" "$bin/modelhostd"; do
+        "$bin/jobd" "$bin/dl" "$bin/jobctl"; do
         if grep -F -x -- "$retired" "$share/MANIFEST" >/dev/null && [ -f "$retired" ] && [ ! -L "$retired" ]; then
             rm -f -- "$retired"
             echo "ok    removed retired $retired"

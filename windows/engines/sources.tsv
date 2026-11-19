@@ -1,0 +1,19 @@
+> The sources of the catalog engines' own installers (engines.tsv,
+> build_engine.py) and of the PyTorch runtime input package
+> (installer/pytorch_engine.py --sources). Same columns as installer/sources.tsv.
+>
+> lemonadeimage is abstraction-provider-lemonade, which builds lemonaded.exe.
+> The engine and model are separate Setup effects with their own consent and
+> pins.
+>
+> pytorchimage and pytorchengine both name the same prepared
+> abstraction-provider-pytorch source commit. The first builds pytorchd; the
+> second is the prepared input directory of the separate PyTorch component
+> (installer/pytorch_engine.py), whose enginefiles manifest comes from that
+> same-source pytorchd setup inputs command. Its CPython, lock-selected wheels
+> and Hummingbird byte pins and license notices remain owned by the provider.
+
+id		repo						ref
+lemonadeimage	openabstractions/abstraction-provider-lemonade	4f8afc1b6a8a404b83f2fa1cfd12efcacc77f524
+pytorchimage	openabstractions/abstraction-provider-pytorch	4b424486c19b53b112feae7cc892f51038235309
+pytorchengine	openabstractions/abstraction-provider-pytorch	4b424486c19b53b112feae7cc892f51038235309

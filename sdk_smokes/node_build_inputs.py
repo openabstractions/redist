@@ -5,6 +5,7 @@ Local inspection and app packaging use the same archive pins without network.
 """
 
 import argparse
+import io
 import hashlib
 import json
 from pathlib import Path
@@ -64,6 +65,26 @@ def download(url: str, target: Path, expected: str, limit: int) -> None:
         partial.replace(target)
     finally:
         partial.unlink(missing_ok=True)
+
+
+def windows_runtime_members(bundle: Path) -> tuple[bytes, dict[str, bytes]]:
+    """Read the two redistributable files from the already available pinned archive."""
+    bundle = Path(bundle)
+    if bundle.is_symlink() or bundle.is_junction() or not bundle.is_file():
+        raise ValueError("the pinned Windows Node archive must be a local regular file")
+    with bundle.open("rb") as source:
+        data = source.read((48 << 20) + 1)
+    if not 0 < len(data) <= 48 << 20 or hashlib.sha256(data).hexdigest() != NODE_WINDOWS_SHA256:
+        raise ValueError("Windows Node archive differs from the reviewed SHA-256")
+    prefix = f"node-v{NODE_VERSION}-win-x64/"
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        result = {}
+        for name, limit in (("node.exe", 128 << 20), ("LICENSE", 1 << 20)):
+            matches = [entry for entry in archive.infolist() if entry.filename == prefix + name]
+            if len(matches) != 1 or not 0 < matches[0].file_size <= limit:
+                raise ValueError("invalid pinned Windows Node member: " + name)
+            result[name] = archive.read(matches[0])
+    return data, result
 
 
 def inspect(root: Path, windows: bool) -> dict:

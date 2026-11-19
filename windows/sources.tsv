@@ -10,8 +10,7 @@
 >         validate.py prints the source as unpinned, and --src takes the
 >         checkout it is handed. A --bin build may take a separately qualified
 >         prebuilt executable regardless of this ref. The 0.4 release gate
->         requires exact source commits for localstores, modelhost,
->         lemonadeimage, pytorchimage and pytorchengine before
+>         requires exact source commits for localstores and modelhost before
 >         publishing its final package candidate.
 >
 > UNRESOLVED is a source with no verified published commit. A payload row naming
@@ -40,28 +39,20 @@
 > 0.4 candidate pins its exact source; redist/tools.tsv supplies the
 > separately qualified prebuilt executable to a --bin package.
 >
+> modelbridge is abstraction-provider-modelbridge, whose go/cmd/residencyd
+> is model residency in the modelhost feature. Its row remains "-" until a
+> candidate pins its exact source; no published module carries residencyd
+> yet, so a --bin package leaves it out and its Residency gate says so.
+>
 > modelhostengine is the reviewed upstream llama.cpp b10825 Windows x64 Vulkan
 > release asset. The source commit identifies its publisher's build; the
 > archive's exact SHA-256 and every kept file are checked before the reduced
 > 24-file OA bundle is derived. Only that separately pinned bundle enters the
 > x64 MSI. Windows ARM64 retains the provider but has no reviewed bundle.
 >
-> lemonadeimage is abstraction-provider-lemonade. The release tools roster
-> selects its planned go/v0.4.0 module for lemonaded.exe. The Windows x64
-> --bin route includes the executable and its declaration when the qualified
-> binary is supplied. The pin below identifies its exact prepared public
-> source; binary qualification remains separate. The engine and model are
-> separate Setup effects with their own consent and pins.
->
-> pytorchimage and pytorchengine both name the same prepared
-> abstraction-provider-pytorch source commit. The first builds pytorchd; the
-> second is the prepared input directory of the separate PyTorch component
-> (installer/pytorch_engine.py), never a core MSI payload, whose enginefiles
-> manifest comes from that same-source pytorchd setup inputs command. Its
-> CPython, lock-selected wheels and Hummingbird byte pins and license notices
-> remain owned by the provider. This source reference does not qualify those
-> native inputs or claim that Go built the third-party binaries. Genuine CI
-> input provenance and the final measured bundle identity remain release holds.
+> The catalog engines' sources (lemonadeimage, pytorchimage and
+> pytorchengine) are in installer/engines/sources.tsv: the core carries no
+> catalog component.
 >
 > ipclibrary is the abstraction-identity commit the abstraction-ipc wheel is
 > built from (research/org-edits/redist/pypi.tsv). Its directory is the one file
@@ -82,10 +73,8 @@ UNRESOLVED	-						-
 charter	openabstractions/abstractions	3ef816c8bbd62a9e1da21c8e51ce69f99b70af41
 localstores	openabstractions/abstraction-storage-over-local-stores	6f4473dcfbe837f45dd0ccbb0ed1b2bc28be13ed
 modelhost	openabstractions/abstraction-provider-modelhost	9086e4702f2a525ec4272821f465f42dca5f1b81
+modelbridge	openabstractions/abstraction-provider-modelbridge	-
 modelpack	openabstractions/abstraction-provider-kit	d85198fe99dadc8786b49454ab188647ed10ae4d
 modelhostengine	ggml-org/llama.cpp	9e0e220594af405a62835dc3a27495729fd8506b
-lemonadeimage	openabstractions/abstraction-provider-lemonade	4f8afc1b6a8a404b83f2fa1cfd12efcacc77f524
-pytorchimage	openabstractions/abstraction-provider-pytorch	4b424486c19b53b112feae7cc892f51038235309
-pytorchengine	openabstractions/abstraction-provider-pytorch	4b424486c19b53b112feae7cc892f51038235309
 ipclibrary	openabstractions/abstraction-identity	24b9c57fad7ca9934d527b776752da87cbd48758
 appmodellibrary	openabstractions/abstraction-facade	5c2de82c6a2328190428a241d6d93bc186d8a233

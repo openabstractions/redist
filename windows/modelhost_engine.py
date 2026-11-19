@@ -1,19 +1,23 @@
-"""Derive the reviewed, tool-free ModelHost bundle from the publisher's ZIP.
+"""Derive ModelHost's engine bundle from OA's llama.cpp build ZIP.
 
 The modelhostd `engine pin --json` output owns the archive, kept-file, runtime
 and bundle pins. The release producer obtains it from its same-source
-executable. The publisher's full archive is an input only; it never enters an
-OA package.
+executable. The archive is OA's own build of llama-server b10825 with the
+loan receiver (adopters/llamacpp/build_native.py `bundle`), signed in the
+release build; `build_native.py repin` writes its receipt into the package
+manifest the pin is read from. It has no download URL: the release build makes
+it, so fetch only checks a present copy.
 
-The publisher's build links the Microsoft Visual C++ runtime, which a clean
-Windows lacks (0xC0000135 in Windows Sandbox). The bundle carries that
-runtime app-locally: derive reads the pin's runtime files from --runtime, the
-build toolchain's redistributable folder (VC/Redist/MSVC/<version>/x64/
-<folder>), and checks each against the pin's size and SHA-256.
+The build links the Microsoft Visual C++ runtime, which a clean Windows lacks
+(0xC0000135 in Windows Sandbox). The bundle carries that runtime app-locally:
+derive reads the pin's runtime files from --runtime, the build toolchain's
+redistributable folder (VC/Redist/MSVC/<version>/x64/<folder>), and checks
+each against the pin's size and SHA-256.
 """
 
 import argparse
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
@@ -21,13 +25,15 @@ import urllib.request
 import zipfile
 
 
-SOURCE_NAME = "llama-b10825-bin-win-vulkan-x64.zip"
+SOURCE_NAME = "llama-b10825-oa.1-build-win-vulkan-x64.zip"
 BUNDLE_NAME = "llama-b10825-oa-win-vulkan-x64.zip"
 RECEIPT_NAME = "llama-b10825-oa-win-vulkan-x64.receipt.json"
-SOURCE_URL = "https://github.com/ggml-org/llama.cpp/releases/download/b10825/" + SOURCE_NAME
+RELEASE = "b10825-oa.1"
 SOURCE_COMMIT = "9e0e220594af405a62835dc3a27495729fd8506b"
-SOURCE_SIZE = 35_227_898
-SOURCE_SHA256 = "8907e5f3b74cb57d93fd94e187a87d85be24dc64e3b0ff2bc1b287da17b31446"
+# llama.cpp's MIT licence text, which the build ZIP carries beside the 17
+# programs and libraries of adopters/llamacpp/native-inputs.json.
+NOTICE = "llama.cpp.txt"
+KEPT_FILES = 18
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 FLAT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 # The runtime DLLs the publisher's build imports (dumpbin /dependents).
@@ -45,24 +51,29 @@ def strict_object(pairs):
 
 def pin(path: Path) -> dict:
     """Parse only the provider's complete, shipping pin format."""
-    value = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=strict_object)
+    return pin_document(json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=strict_object))
+
+
+def pin_document(value) -> dict:
+    """Check one decoded pin document: OA's build ZIP by name, commit, size
+    and SHA-256, the derived bundle, and the kept and runtime files."""
     if (not isinstance(value, dict)
             or set(value) != {"schema", "release", "program", "archive", "bundle", "files", "runtime"}
             or type(value["schema"]) is not int or value["schema"] != 1
-            or value["release"] != "b10825" or value["program"] != "llama-server.exe"):
+            or value["release"] != RELEASE or value["program"] != "llama-server.exe"):
         raise ValueError("invalid ModelHost engine pin document")
     source, bundle, files, runtime = value["archive"], value["bundle"], value["files"], value["runtime"]
     if (not isinstance(source, dict)
             or set(source) != {"name", "url", "source_commit", "size_bytes", "sha256"}
-            or source != {"name": SOURCE_NAME, "url": SOURCE_URL,
-                          "source_commit": SOURCE_COMMIT, "size_bytes": SOURCE_SIZE,
-                          "sha256": SOURCE_SHA256}
+            or source["name"] != SOURCE_NAME or source["url"] != "" or source["source_commit"] != SOURCE_COMMIT
+            or type(source["size_bytes"]) is not int or source["size_bytes"] <= 0
+            or not isinstance(source["sha256"], str) or not SHA.fullmatch(source["sha256"])
             or not isinstance(bundle, dict)
             or set(bundle) != {"name", "size_bytes", "sha256"}
             or bundle["name"] != BUNDLE_NAME
             or type(bundle["size_bytes"]) is not int or bundle["size_bytes"] <= 0
             or not isinstance(bundle["sha256"], str) or not SHA.fullmatch(bundle["sha256"])
-            or not isinstance(files, list) or len(files) != 24 + len(RUNTIME_FILES)
+            or not isinstance(files, list) or len(files) != KEPT_FILES + len(RUNTIME_FILES)
             or not isinstance(runtime, dict) or set(runtime) != {"name", "version", "folder", "files"}
             or not all(isinstance(runtime[key], str) and runtime[key] for key in ("name", "version", "folder"))
             or not isinstance(runtime["files"], list) or set(runtime["files"]) != RUNTIME_FILES
@@ -82,8 +93,8 @@ def pin(path: Path) -> dict:
         names.add(name)
     if not RUNTIME_FILES <= names:
         raise ValueError("ModelHost bundle pin lacks a runtime file it names")
-    if "LICENSE-LLVM-OpenMP" not in names or "llama-server.exe" not in names:
-        raise ValueError("ModelHost bundle lacks its server or LLVM notice")
+    if NOTICE not in names or "llama-server.exe" not in names:
+        raise ValueError("ModelHost bundle lacks its server or llama.cpp notice")
     return value
 
 
@@ -101,20 +112,20 @@ def verify_source(path: Path, identity: dict) -> None:
     path = Path(path)
     archive = identity["archive"]
     if path.name != archive["name"] or not path.is_file() or measured(path) != (archive["size_bytes"], archive["sha256"]):
-        raise ValueError("publisher ModelHost ZIP differs from reviewed b10825 source")
+        raise ValueError("OA's llama.cpp build ZIP differs from the provider pin")
+    kept = sorted(entry["path"] for entry in identity["files"] if entry["path"] not in RUNTIME_FILES)
     with zipfile.ZipFile(path) as source:
-        names = source.namelist()
-        if len(names) != 52 or len(set(names)) != 52 or any(not FLAT.fullmatch(name) for name in names):
-            raise ValueError("publisher ModelHost ZIP has an unreviewed member roster")
+        if source.namelist() != kept:
+            raise ValueError("OA's llama.cpp build ZIP has an unpinned member roster")
         for entry in identity["files"]:
             if entry["path"] in RUNTIME_FILES:
                 continue
             try:
                 data = source.read(entry["path"])
             except KeyError as error:
-                raise ValueError("publisher ModelHost ZIP lacks a pinned file") from error
+                raise ValueError("OA's llama.cpp build ZIP lacks a pinned file") from error
             if (len(data), hashlib.sha256(data).hexdigest()) != (entry["size_bytes"], entry["sha256"]):
-                raise ValueError("publisher ModelHost kept file differs: " + entry["path"])
+                raise ValueError("OA's llama.cpp build kept file differs: " + entry["path"])
 
 
 def receipt_bytes(identity: dict) -> bytes:
@@ -290,6 +301,20 @@ def runtime_projections(asset: dict) -> dict[str, bytes]:
             "cmd/lemonaded/runtime_pin_generated.go": (header + "package main\n\n" + name.rstrip() + "\n").encode("utf-8")}
 
 
+def pack_bundle(source: Path, identity: dict, supplied: dict) -> bytes:
+    """The bundle's bytes: the pin's kept files from source and its runtime
+    files from supplied, sorted, stored, 1980 times, mode 0644."""
+    output = io.BytesIO()
+    with zipfile.ZipFile(source) as build, zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as bundle:
+        for entry in sorted(identity["files"], key=lambda item: item["path"]):
+            info = zipfile.ZipInfo(entry["path"], date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_STORED
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            bundle.writestr(info, supplied[entry["path"]] if entry["path"] in supplied else build.read(entry["path"]))
+    return output.getvalue()
+
+
 def derive(source: Path, bundle: Path, receipt: Path, identity: dict, runtime: Path) -> dict:
     verify_source(source, identity)
     supplied = runtime_bytes(runtime, identity)
@@ -302,13 +327,8 @@ def derive(source: Path, bundle: Path, receipt: Path, identity: dict, runtime: P
     if partial.exists():
         raise FileExistsError("unfinished ModelHost bundle exists: " + str(partial))
     try:
-        with zipfile.ZipFile(source) as publisher, zipfile.ZipFile(partial, "w", compression=zipfile.ZIP_STORED) as output:
-            for entry in sorted(identity["files"], key=lambda item: item["path"]):
-                info = zipfile.ZipInfo(entry["path"], date_time=(1980, 1, 1, 0, 0, 0))
-                info.compress_type = zipfile.ZIP_STORED
-                info.create_system = 3
-                info.external_attr = 0o100644 << 16
-                output.writestr(info, supplied[entry["path"]] if entry["path"] in supplied else publisher.read(entry["path"]))
+        with partial.open("xb") as output:
+            output.write(pack_bundle(source, identity, supplied))
         if measured(partial) != (identity["bundle"]["size_bytes"], identity["bundle"]["sha256"]):
             raise ValueError("derived ModelHost bundle differs from provider's reviewed digest")
         partial.replace(bundle)
@@ -352,7 +372,11 @@ def fetch_file(source: Path, expected: dict, verify, label: str) -> None:
 
 
 def fetch(source: Path, identity: dict) -> None:
-    fetch_file(source, identity["archive"], lambda path: verify_source(path, identity), "ModelHost source")
+    """Check a present build ZIP. OA's build has no download URL: the release
+    build makes it with adopters/llamacpp/build_native.py."""
+    if not Path(source).exists():
+        raise ValueError("OA's llama.cpp build ZIP is made by adopters/llamacpp/build_native.py; it is not downloaded: " + str(source))
+    verify_source(source, identity)
 
 
 def main(argv=None):

@@ -53,55 +53,6 @@ IDL_GENERATOR_TEST_TIMEOUT = "20m"
 MCP_GATEWAY_TEST_TIMEOUT = "20m"
 MCP_GATEWAY_RACE_TIMEOUT = "30m"
 MCP_GATEWAY_MODULE = "github.com/openabstractions/abstractions/mcp-gateway"
-OPENCODE_WINDOWS_NATIVE = "opencode-windows-native"
-OPENCODE_WINDOWS_NATIVE_PIN = "opencode windows native sha256"
-OPENCODE_WINDOWS_NATIVE_OWNERS = ("scripts/build_node_addon.py", "installer/runtime_imports.py")
-
-
-# The existing Node 24 x64 SDK contains about 2,700 files and 62 MB.
-OPENCODE_NATIVE_MAX_MEMBERS = 4096
-OPENCODE_NATIVE_MAX_FILE = 8 * 1024 * 1024
-OPENCODE_NATIVE_MAX_BYTES = 96 * 1024 * 1024
-
-
-def opencode_native_files(root):
-    root = ordinary_path(root, kind="directory")
-    files, pending = [], [root]
-    members = total = 0
-    while pending:
-        for path in pending.pop().iterdir():
-            members += 1
-            if members > OPENCODE_NATIVE_MAX_MEMBERS:
-                raise ValueError("frozen Windows OpenCode native input exceeds its member limit")
-            if path.is_dir():
-                pending.append(ordinary_path(path, kind="directory"))
-                continue
-            path = ordinary_path(path, kind="file")
-            size = path.stat().st_size
-            total += size
-            if size > OPENCODE_NATIVE_MAX_FILE or total > OPENCODE_NATIVE_MAX_BYTES:
-                raise ValueError("frozen Windows OpenCode native input exceeds its byte limit")
-            files.append((path.relative_to(root).as_posix(), path, size))
-    return sorted(files)
-
-
-def opencode_windows_native_digest(root):
-    digest = hashlib.sha256()
-    for name, path, size in opencode_native_files(root):
-        name = name.encode()
-        digest.update(len(name).to_bytes(4, "big") + name)
-        digest.update(size.to_bytes(8, "big"))
-        with path.open("rb") as source:
-            remaining = size
-            while remaining:
-                chunk = source.read(min(remaining, 64 * 1024))
-                if not chunk:
-                    raise ValueError("frozen Windows OpenCode native input changed size")
-                digest.update(chunk)
-                remaining -= len(chunk)
-            if source.read(1):
-                raise ValueError("frozen Windows OpenCode native input changed size")
-    return digest.hexdigest()
 
 
 PLATFORMS = ("windows", "linux", "macos")
@@ -156,11 +107,10 @@ def version_tuple(value):
     return parts + (0,) * (3 - len(parts))
 
 
-OPENCODE_CACHE_PIN = "opencode dependencies sha256"
 SERVE_MODULE = "github.com/openabstractions/abstractions/serve"
 
 
-def opencode_workflow_step(job, step):
+def serve_workflow_step(job, step):
     return (job.get("repo"), job.get("workflow"), job.get("job"), step.get("name")) == (
         "abstractions", "build.yml", "go", "build and test") and bool(
             re.search(r"(?m)^\s*for module in serve\s", step.get("run", "")))
@@ -168,7 +118,7 @@ def opencode_workflow_step(job, step):
 
 def windows_serve_download_job(job):
     return job.get("module") == SERVE_MODULE or any(
-        opencode_workflow_step(job, step) for step in job.get("steps", ()))
+        serve_workflow_step(job, step) for step in job.get("steps", ()))
 
 
 def windows_download_volume():
@@ -853,128 +803,6 @@ class Leg:
                        "required": required, "observed": observed, "requirement_source": requirement_source})
         return checks
 
-    def stage_opencode_dependencies(self, job, workspace, env, steps, *, charter=None):
-        bundle = self.bundle / "opencode-dependencies"
-        adopter = (charter or workspace / job["repo"]) / "adopters/opencode"
-        helper = adopter / "test"
-        destination = (workspace if charter is not None else workspace.parent) / "opencode-receiving"
-        expected = self.plan["inputs"][OPENCODE_CACHE_PIN]
-        if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
-            raise Unsupported("invalid frozen OpenCode input digest")
-        native = None
-        if self.name == "windows":
-            env = {key: value for key, value in env.items() if key.upper() not in
-                   {"ABSTRACTION_IPC_NODE", "NODE_OPTIONS", "NODE_PATH", "VSINSTALLDIR"}}
-            native = self.admit_opencode_windows_native(workspace, env)
-        program = """import sys
-from pathlib import Path
-import hashlib
-from file_boundary import ordinary_path
-bundle, adopter, destination = map(Path, sys.argv[2:5])
-sha = hashlib.sha256()
-root = ordinary_path(bundle, kind='directory')
-for path in sorted(root.rglob('*'), key=lambda p: p.relative_to(root).as_posix()):
-    if path.is_dir():
-        ordinary_path(path, kind='directory')
-        continue
-    path = ordinary_path(path, kind='file')
-    name, content = path.relative_to(root).as_posix().encode(), path.read_bytes()
-    sha.update(len(name).to_bytes(4, 'big') + name)
-    sha.update(len(content).to_bytes(8, 'big') + content)
-if sha.hexdigest() != sys.argv[5]:
-    raise ValueError('frozen OpenCode dependency bundle digest differs')
-sys.path.insert(0, sys.argv[1])
-from run_node_tests import LINKED, receive_dependency_cache
-if sys.argv[6] == 'roster':
-    for item in LINKED:
-        relative = Path(item)
-        if len(relative.parts) != 3 or relative.parts[0] != 'openabstractions-flat' or relative.parts[2] != 'javascript':
-            raise ValueError('invalid linked OpenCode source: ' + item)
-        print(relative.parts[1])
-else:
-    import os
-    receive_dependency_cache(bundle, adopter, destination, environment=os.environ)
-"""
-        # The trusted stage helpers live beside this runner in the frozen bundle.
-        invocation = [sys.executable, "-I", "-B", "-c",
-                      "import sys; sys.path.insert(0, sys.argv.pop(1));\n" + program,
-                      str(Path(__file__).resolve().parent), str(helper), str(bundle), str(adopter), str(destination), expected]
-        try:
-            roster = subprocess.run([*invocation, "roster"], cwd=workspace, env=env, check=True,
-                                    capture_output=True, text=True, timeout=60).stdout.splitlines()
-        except (OSError, subprocess.SubprocessError) as error:
-            raise Unsupported("frozen OpenCode input: " + (getattr(error, "stderr", None) or str(error))) from error
-        if job.get("opencode_siblings") is not None and roster != job["opencode_siblings"]:
-            raise Unsupported("OpenCode source roster differs from the frozen plan")
-        if not roster or len(roster) != len(set(roster)) or any(not re.fullmatch(r"abstraction-[a-z0-9-]+", name) for name in roster):
-            raise Unsupported("invalid OpenCode source roster")
-        for repo in roster:
-            target = workspace / repo
-            result = self.clone(repo, target, env)
-            steps.append(dict(result, name="checkout OpenCode dependency " + repo))
-            if result["exit"] != 0:
-                return None
-            if not (target / "javascript/package.json").is_file():
-                raise Unsupported("staged OpenCode JavaScript source missing: " + repo)
-        result = self.execute([*invocation, "install"], workspace, env, 300, "install frozen OpenCode dependencies")
-        steps.append(dict(result, name="install frozen OpenCode dependencies"))
-        if result["exit"] != 0:
-            return None
-        env = dict(env, OA_AI_SDK_PROVIDER_MODULES=str(destination / "node_modules"))
-        if native is not None:
-            return self.stage_opencode_windows_native(workspace, destination, env, steps, native)
-        return env
-
-    def admit_opencode_windows_native(self, workspace, env):
-        native = self.bundle / OPENCODE_WINDOWS_NATIVE
-        pin = self.plan["inputs"].get(OPENCODE_WINDOWS_NATIVE_PIN)
-        if not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin):
-            raise Unsupported("Windows Serve requires ABSTRACTION_STAGE_OPENCODE_WINDOWS_NODE_SDK to freeze the native build inputs")
-        try:
-            if opencode_windows_native_digest(native) != pin:
-                raise ValueError("frozen OpenCode Node SDK or native build owner differs")
-            for name in OPENCODE_WINDOWS_NATIVE_OWNERS:
-                ordinary_path(native / name, kind="file")
-            node = shutil.which("node", path=env.get("PATH", ""))
-            if not node:
-                raise ValueError("selected Node executable is unavailable")
-            observed = subprocess.run([node, "--version"], cwd=workspace, env=env, check=True,
-                                      capture_output=True, text=True, timeout=15).stdout.strip()
-            if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", observed):
-                raise ValueError("selected Node executable did not return a release version")
-            sdk = native / "node-sdk" / observed[1:]
-            for name in ("include/node/node_api.h", "x64/node.lib"):
-                if not (sdk / name).is_file():
-                    raise ValueError("frozen OpenCode Node SDK lacks headers or node.lib for selected Node " + observed)
-                ordinary_path(sdk / name, kind="file")
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            raise Unsupported(str(error)) from error
-        return native
-
-    def stage_opencode_windows_native(self, workspace, destination, env, steps, native):
-        # Reuse the native owner's private input layout in this disposable job.
-        root = destination / "native-build"
-        identity = root / "openabstractions-flat" / "abstraction-identity"
-        identity.mkdir(parents=True)
-        staged = workspace / "abstraction-identity"
-        for name in ("cpp", "fileid", "javascript"):
-            shutil.copytree(staged / name, identity / name)
-        for name in OPENCODE_WINDOWS_NATIVE_OWNERS:
-            path = root / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(native / name, path)
-        build_tmp = root / "tmp"
-        build_tmp.mkdir()
-        result = self.execute([sys.executable, "-B", str(root / OPENCODE_WINDOWS_NATIVE_OWNERS[0]),
-                               "--run", "--force", "--node-sdk", str(native / "node-sdk")],
-                              root, dict(env, TMP=str(build_tmp), TEMP=str(build_tmp)), 300,
-                              "build frozen OpenCode Windows IPC addon")
-        steps.append(dict(result, name="build frozen OpenCode Windows IPC addon"))
-        if result["exit"] != 0:
-            return None
-        addon = ordinary_path(identity / "javascript/native/oa_ipc_node.node", kind="file")
-        return dict(env, ABSTRACTION_IPC_NODE=str(addon))
-
     # -- module --
     def module(self, job, job_dir, env):
         steps = []
@@ -997,10 +825,6 @@ else:
             # The IDL tests launch Python directly on every platform.
             env = dict(env, PYTHON=sys.executable)
             env.pop("IDL_GEN_TESTS_WITHOUT_PYTHON", None)
-        if job["module"] == SERVE_MODULE and OPENCODE_CACHE_PIN in self.plan.get("inputs", {}):
-            env = self.stage_opencode_dependencies(job, workspace, env, steps)
-            if env is None:
-                return steps
         module_steps, packages = run_module_gate(directory, env, job.get("timeout", 3600), job["module"],
                                                   self.execute, self.note)
         job["race_packages"] = packages
@@ -1133,12 +957,7 @@ else:
                     else:
                         raise Unsupported("action " + action)
                 else:
-                    if opencode_workflow_step(job, step) and OPENCODE_CACHE_PIN in self.plan.get("inputs", {}):
-                        step_env = self.stage_opencode_dependencies(job, workspace.parent, step_env, steps, charter=workspace)
-                        if step_env is None:
-                            status = "failure"
-                            continue
-                    script = substitute(step["run"], context)
+                    script =substitute(step["run"], context)
                     shell_name = step.get("shell") or job.get("shell") or "bash"
                     if shell_name != "bash":
                         raise Unsupported("shell " + shell_name)

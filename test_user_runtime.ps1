@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet('ValidateOnly','Verify','User','FailingCandidate','CheckLogs','LocalAccount','ComfyCancelReadback')][string]$Mode = 'ValidateOnly',
+    [ValidateSet('ValidateOnly','Verify','User','FailingCandidate','CheckLogs','LocalAccount')][string]$Mode = 'ValidateOnly',
     [switch]$Help,
     [string]$MsiPath,
     [string]$ExpectedSid,
@@ -15,7 +15,7 @@
     [string]$NodePath,
     [string]$SdkSmokes,
     [string]$NativeCoreRequest,
-    [ValidateSet(0,3600)][int]$SoakSeconds = 0,
+    [ValidateSet(0,300,3600)][int]$SoakSeconds = 0,
     [string]$ExpectedRuntimeSha256,
     [string]$ExpectedSupervisorSha256,
     [string]$SoakRequestPath,
@@ -26,9 +26,7 @@
     [string]$ResultDirectory = (Join-Path (Get-Location) 'user-runtime-diagnostics'),
     # CheckLogs: verbose MSI logs a finished run collected, separated by '|'.
     [string]$UpgradeLogs,
-    [string]$RemovalLogs,
-    [string]$NativeCoreRequestSHA256,
-    [ValidateRange(15,300)][int]$CancellationSeconds = 180
+    [string]$RemovalLogs
 )
 $ErrorActionPreference = 'Stop'
 if ($Help) {
@@ -40,10 +38,6 @@ Per-user Windows installer qualification.
 Modes
   ValidateOnly      parse the fixture and change nothing (default)
   CheckLogs         check collected MSI logs: -UpgradeLogs a|b -RemovalLogs c|d
-  ComfyCancelReadback  start with RC ComfyUI closed. Open it at the collector's prompt,
-                    then queue and cancel one video from Jobs as prompted.
-                    Requires -NativeCoreRequest PATH -NativeCoreRequestSHA256 HEX
-                    -ResultDirectory FRESH_ABSOLUTE_DIR [-CancellationSeconds 180].
   FailingCandidate  write a copy of -MsiPath that fails after its files: -Output PATH [-NewProductCode]
                     -AppFailureBinary OpenCodeInstallerHost injects a deferred missing DLL entry
                     into an app MSI for the disposable bundle failure regression.
@@ -60,8 +54,9 @@ Case options (Verify and LocalAccount)
   -PredecessorMsiPath PATH -PredecessorSHA256 HEX -PredecessorVersion X.Y.Z -ExpectedVersion X.Y.Z
   -PredecessorElsewhere  -FailUpgrade  -FailSameVersion
   -ResultDirectory DIR   logs and evidence (default .\user-runtime-diagnostics)
-  -SoakSeconds 3600 -ExpectedRuntimeSha256 HEX -ExpectedSupervisorSha256 HEX -SoakRequestPath PATH
-                    rehearsal-only installed hour; default0 preserves ordinary lifetime
+  -SoakSeconds 3600|300 -ExpectedRuntimeSha256 HEX -ExpectedSupervisorSha256 HEX -SoakRequestPath PATH
+                    rehearsal-only installed hour, or the nightly rehearsal's 5 minutes;
+                    default0 preserves ordinary lifetime
 '@
     exit 0
 }
@@ -82,10 +77,14 @@ if ($Mode -eq 'ValidateOnly') {
 # invoking account itself and starts User with the account's SID as its marker.
 $localAccountChild = $Mode -eq 'User' -and $env:OA_FIXTURE_LOCAL_ACCOUNT -and
     $env:OA_FIXTURE_LOCAL_ACCOUNT -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-# A cold Sandbox spends over 120 seconds checking a signed MSI in Windows Installer.
-$localInstallSeconds = 300
-$localInstallExtraSeconds = $localInstallSeconds - 90
-if ($Mode -notin @('CheckLogs','LocalAccount','ComfyCancelReadback') -and -not $localAccountChild -and ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted')) {
+# Every msiexec call is bounded by a measured cold signed install: 133 s in a
+# cold Sandbox (CI run 46021169112), 121.7 s of it in the Windows signature
+# policy check. The bound is that measurement with a 2.25x margin for parallel
+# load. $msiExtraSeconds is what each account child adds over the 90 s
+# Invoke-Bounded default that Get-UserFixtureSeconds budgets for an install.
+$msiSeconds = 300
+$msiExtraSeconds = $msiSeconds - 90
+if ($Mode -notin @('CheckLogs','LocalAccount') -and -not $localAccountChild -and ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted')) {
     throw 'This mutating fixture requires a disposable GitHub-hosted runner.'
 }
 function Get-ProfileFolder([Environment+SpecialFolder]$Folder, [scriptblock]$Resolve = {
@@ -406,7 +405,7 @@ function Get-InstalledSoakProcesses([string]$Central,[string]$RuntimeHash,[strin
     try {
         $supervisor=Join-Path (Split-Path -Parent $Central) 'openabstractionsw.exe'
         $processes=@(Get-RuntimeProcesses $Sid)
-        foreach ($role in @(@('runtime',$Central,$RuntimeHash,'serve runtime --supervised'),
+        foreach ($role in @(@('runtime',$Central,$RuntimeHash,'serve runtime --supervised(?: --crash-(?:output|report) [0-9]+)*'),
                             @('supervisor',$supervisor,$SupervisorHash,'serve supervisor(?: --service)?'))) {
             $matches=@($processes | Where-Object { $_.ExecutablePath -ceq $role[1] -and
                 $_.CommandLine -cmatch ('^"?' + [regex]::Escape($role[1]) + '"?\s+' + $role[3] + '$') })
@@ -526,7 +525,9 @@ function Get-InstalledSoakLogInterval($State,[int]$Index,[string]$Evidence) {
         if(-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Linked soak log history'}
         $paths+=@(Get-ChildItem -LiteralPath $history -File | Where-Object {$_.Name -cmatch '^\d{20}\.jsonl$'} | Sort-Object Name | ForEach-Object {$_.FullName})
     }
-    $paths+= $active
+    # The logging service creates its records file with its first record; until then an
+    # interval holds none.
+    if(Test-Path -LiteralPath $active){$paths+= $active}
     if($paths.Count -gt 128){throw 'Unbounded runtime log inventory'}
     foreach($path in $paths){
         $item=Get-Item -LiteralPath $path -Force
@@ -590,10 +591,10 @@ function Get-InstalledSoakLogInterval($State,[int]$Index,[string]$Evidence) {
 function Assert-InstalledRuntimeSoak([string]$Central,[string]$RuntimeHash,[string]$SupervisorHash,
     [string]$Sid,[int]$Seconds,[string]$Evidence,[string[]]$InputPaths,[string]$Version='0.8.0') {
     if ($Seconds -eq 0) { return }
-    if ($Seconds -ne 3600 -or $RuntimeHash -cnotmatch '^[0-9a-f]{64}$' -or $SupervisorHash -cnotmatch '^[0-9a-f]{64}$' -or -not $InputPaths.Count) { throw 'Soak needs exactly 3600s and exact payload/input pins' }
+    if ($Seconds -notin @(300,3600) -or $RuntimeHash -cnotmatch '^[0-9a-f]{64}$' -or $SupervisorHash -cnotmatch '^[0-9a-f]{64}$' -or -not $InputPaths.Count) { throw 'Soak needs 300 or 3600 seconds and exact payload/input pins' }
     if (Test-Path -LiteralPath $Evidence) { throw 'Soak attempt already exists; partial evidence cannot resume' }
     if (Test-Path -LiteralPath ($Evidence+'.health-0.json')) { throw 'Soak partial health evidence already exists; cannot resume' }
-    $report=[ordered]@{ result='fail'; required_seconds=3600; cadence_seconds=60; cycle_budget_seconds=125;
+    $report=[ordered]@{ result='fail'; required_seconds=$Seconds; cadence_seconds=60; cycle_budget_seconds=125;
         max_gap_seconds=185; samples=@(); processes=@(); inputs=$null; observed_awake_seconds=0 }
     $held=@(); $failure=$null; $logState=$null
     try {
@@ -612,7 +613,7 @@ function Assert-InstalledRuntimeSoak([string]$Central,[string]$RuntimeHash,[stri
         $previous=Assert-InstalledSoakClock (Get-InstalledSoakClock) $null
         $report.start_clock=$previous
         $start=$previous.awake
-        for ($sample=0; $sample -lt 64; $sample++) {
+        for ($sample=0; $sample -lt ([int]($Seconds/60)+4); $sample++) {
             $before=Assert-InstalledSoakClock (Get-InstalledSoakClock) $previous
             Assert-InstalledSoakProcesses $held $Sid
             Assert-RuntimeReady $Central ($Evidence + '.health-' + $sample)
@@ -630,12 +631,12 @@ function Assert-InstalledRuntimeSoak([string]$Central,[string]$RuntimeHash,[stri
             if (($after.after-$before.before) -gt 1250000000) { throw 'Soak readiness cycle exceeded 125s' }
             $report.samples += [ordered]@{ index=$sample; begin=$before; end=$after; health=($Evidence+'.health-'+$sample+'.json') }
             $report.observed_awake_seconds=($after.awake-$start)/10000000
-            if ($report.observed_awake_seconds -ge 3600) { $report.result='pass'; break }
+            if ($report.observed_awake_seconds -ge $Seconds) { $report.result='pass'; break }
             $previous=$after
             $pause=[Math]::Max([decimal]0,[decimal]60000-($after.awake-$before.awake)/10000)
             if ($pause -gt 0) { Start-Sleep -Milliseconds ([int][Math]::Ceiling($pause)) }
         }
-        if ($report.result -cne 'pass') { throw 'Soak sample bound exhausted without a full observed hour' }
+        if ($report.result -cne 'pass') { throw 'Soak sample bound exhausted before the full observed duration' }
     } catch { $failure=$_; $report.failure=$_.Exception.Message } finally {
         if($logState){foreach($entry in $logState.held.Values){if($entry.pending.Length){$report.result='fail';if(-not $failure){$failure='Incomplete runtime log record at soak end'}};$entry.stream.Dispose()}}
         foreach ($entry in $held) { $entry.handle.Dispose() }
@@ -804,7 +805,7 @@ function Assert-PreviousProcessesExited($Processes) {
     }
 }
 function Assert-SameVersionReinstall([string]$Package, [string]$Version, [string]$ProductCode, [string]$Central, [string]$Sentinel, [string]$Value) {
-    Invoke-Bounded msiexec.exe @('/i',"`"$Package`"",'/qn','/norestart','ALLUSERS=2','MSIINSTALLPERUSER=1','REINSTALL=ALL','REINSTALLMODE=vomus','/l*v','user-reinstall.log')
+    Invoke-Bounded msiexec.exe @('/i',"`"$Package`"",'/qn','/norestart','ALLUSERS=2','MSIINSTALLPERUSER=1','REINSTALL=ALL','REINSTALLMODE=vomus','/l*v','user-reinstall.log') $msiSeconds
     Assert-InstalledVersion $Version $ProductCode
     Assert-RuntimeReady $Central reinstall-status
     Assert-RetainedSentinel $Sentinel $Value
@@ -848,13 +849,38 @@ function Assert-UpgradeExclusionLog([string]$Text, [string]$Action = 'BeginUserU
     if (-not $op.Success) { throw "$Action was not executed from the early script" }
     if ((([int64]$op.Groups[1].Value -band 2048) -eq 0) -ne $user) { throw "$Action executed with the wrong token" }
     $guid = '\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}'
-    if (-not [regex]::IsMatch($op.Groups[2].Value, "^service begin-upgrade --$scope `"[A-Za-z]:\\[^`"\[\]]+\\\.`" --related `"$guid(?:;$guid)*`"\z")) {
+    $chain = if ($user) { '' } else { '(?: --chain "(?:[0-9a-f]{32})?")?' }
+    $beginTarget = [regex]::Match($op.Groups[2].Value, "^service begin-upgrade --$scope `"(?<folder>[A-Za-z]:\\[^`"\[\]]+\\\.)`" --related `"$guid(?:;$guid)*`"$chain(?: --incoming `"(?<incoming>$guid)`" `"[0-9]{1,5}(?:\.[0-9]{1,5}){2,3}`")?\z")
+    if (-not $beginTarget.Success) {
         throw "$Action target was not a resolved install folder and related product list: $($op.Groups[2].Value)"
     }
     $end = [regex]::Match($script.Substring($op.Index + $op.Length), "Executing op: CustomActionSchedule\(Action=$release,ActionType=(\d+),Source=[^,\r\n]*,Target=([^\r\n]*),\)")
     if (-not $end.Success) { throw "$release was not registered for commit after $Action" }
     $kind = [int64]$end.Groups[1].Value
-    if (-not ($kind -band 512) -or ((($kind -band 2048) -eq 0) -ne $user) -or $end.Groups[2].Value -cne "service end-upgrade --$scope") {
+    $commitTarget = "service end-upgrade --$scope"
+    if ($beginTarget.Groups['incoming'].Success) { $commitTarget += " --incoming `"$($beginTarget.Groups['incoming'].Value)`"" }
+    $endTarget = $end.Groups[2].Value
+    $matched = $endTarget -ceq $commitTarget
+    $prefix = "$commitTarget --folder `"$($beginTarget.Groups['folder'].Value)`" --programs `""
+    if (-not $matched -and $beginTarget.Groups['incoming'].Success -and
+        $endTarget.Length -gt $prefix.Length -and $endTarget.StartsWith($prefix, [StringComparison]::Ordinal) -and $endTarget.EndsWith('"')) {
+        $roster = $endTarget.Substring($prefix.Length, $endTarget.Length - $prefix.Length - 1)
+        $rows = $roster.Split('|')
+        $names = @()
+        $last = ''
+        $matched = $roster.Length -le 4096 -and $rows.Count -le 15
+        foreach ($row in $rows) {
+            $item = [regex]::Match($row, '\A([A-Za-z0-9][A-Za-z0-9 .-]*\.exe)=sha256:[0-9a-f]{64}\z')
+            if (-not $item.Success -or [string]::CompareOrdinal($item.Groups[1].Value, $last) -le 0) {
+                $matched = $false
+                break
+            }
+            $last = $item.Groups[1].Value
+            $names += $last
+        }
+        $matched = $matched -and ('openabstractions.exe' -cin $names) -and ('openabstractionsw.exe' -cin $names)
+    }
+    if (-not ($kind -band 512) -or ((($kind -band 2048) -eq 0) -ne $user) -or -not $matched) {
         throw "$release is not the commit release of the $Action record: $($end.Value)"
     }
     $removal = [regex]::Match($Text, 'Action start [^\r\n]*: RemoveExistingProducts\.')
@@ -1233,20 +1259,7 @@ function Assert-InstalledNativePresenter([string]$Panel, [int]$Seconds = 10) {
 }
 function Get-SelectedAppPlan($Native) {
     if (-not $Native.core.adopter_journey) { return @() }
-    $nativeApps=@($Native.selected_app_chain.apps|Where-Object{$_.variant -ceq 'oa-comfyui-native'})
     $journey=$Native.core.adopter_journey
-    if($Native.adopter_case -ceq 'j1' -or $nativeApps.Count){
-        if($Native.adopter_case -cne 'j1' -or $nativeApps.Count -ne 1 -or
-            $Native.kind -cne 'local_msi' -or $Native.acceptance.profile -cne 'automated' -or $Native.core.ordinary -or
-            $Native.source_sha -cnotmatch '^[0-9a-f]{40}$' -or $Native.core.source_sha -cne $Native.source_sha -or
-            $journey.source_sha -cne $Native.source_sha -or $journey.version -cne $Native.version -or
-            $Native.core.helper.sha256 -cnotmatch '^[0-9a-f]{64}$' -or $journey.probe_source_sha256 -cne $Native.core.helper.sha256){
-            throw 'Authenticated automated native J1 component request required'
-        }
-        # The dispatcher selects the native collectors. Comparisons remain a
-        # final receiving requirement after this component has run.
-        $null=Assert-J1NativeInputs $Native
-    }
     $script:SelectedFileIdentityProbe=Get-SelectedIdentityProbe $Native
     $chain = $Native.selected_app_chain
     $readback = $Native.selected_app_readback
@@ -1260,19 +1273,6 @@ function Get-SelectedAppPlan($Native) {
         (@($readback.PSObject.Properties.Name | Sort-Object) -join ',') -cne ($ids -join ',')) { throw 'Selected application chain differs from accepted adopter membership' }
     $plans = @()
     foreach ($app in $chain.apps) {
-        if($app.variant -ceq 'oa-comfyui-native') {
-            $compiled=$readback.PSObject.Properties[$app.id].Value
-            if($app.id -cne 'comfyui' -or $compiled.variant -cne $app.variant -or $compiled.scope -cne 'perUser' -or
-                -not @($compiled.native_files).Count -or $compiled.native.binary.sha256 -cne $app.delivery.binary.sha256 -or
-                $compiled.native.binary.bytes -ne $app.delivery.binary.bytes -or
-                $compiled.native.identity.version -cnotmatch '^[A-Za-z0-9._-]{1,64}$' -or $compiled.native.identity.version -cin @('.','..')){
-                throw 'Authenticated native Comfy archive/payload projection required'
-            }
-            $root=Join-Path (Get-ProfileFolder LocalApplicationData) ('OA\a\cu\'+$compiled.native.identity.version)
-            if(Test-Path -LiteralPath $root){throw 'Preexisting native Comfy installation is protected'}
-            $plans+=@{app=$app;compiled=$compiled;native=$true;root=$root;files=$compiled.native_files}
-            continue
-        }
         $package = Assert-SelectedAppFile $app
         if ([IO.Path]::GetExtension($package) -ine '.msi') { throw 'Selected application integration is not an MSI' }
         $compiled = $readback.PSObject.Properties[$app.id].Value
@@ -1315,7 +1315,6 @@ function Get-SelectedAppPlan($Native) {
 function Assert-SelectedAppProductsAbsent($Plans) {
     $installer=New-Object -ComObject WindowsInstaller.Installer
     foreach($plan in $Plans){
-        if($plan.native){if(Test-Path -LiteralPath $plan.root){throw 'Preexisting native Comfy installation is protected'};continue}
         if(@($installer.ProductsEx($plan.compiled.product_code,'',7)).Count){throw 'Preexisting application integration is protected'}
         foreach($code in @($plan.related_upgrade_codes)){
             # RelatedProducts includes installed/advertised current-user and
@@ -1533,437 +1532,6 @@ function Get-NewSelectedHost($Plan,$BeforeRoots,[DateTime]$Started,[string]$Supp
     if(($pin.sha256 -and $pin.sha256 -cne $program[0].sha256) -or ($pin.bytes -and $pin.bytes -ne $program[0].bytes)){throw 'Installed host differs from declared source executable pin'}
     return @{root=$root;display_icon=$rows[0].icon;files=$files;executable=$program[0];remover=$remover[0];signer_thumbprint=$SupplierThumbprint;signatures=$signatures;registry=$rows;root_identity=(Get-SelectedFileIdentity $root);observed_at=[DateTime]::UtcNow.ToString('o')}
 }
-function Invoke-J1ApplicationCollection($Native,$Runtime,[string]$Account,[string]$Directory,[string]$Operation) {
-    if($Operation -cnotin @('observe','activate','graph')){throw 'Unknown fixed J1 application observation'}
-    Assert-FixtureMutationSafe
-    $spec=Assert-J1SelectionInputs $Native
-    $manifest=Get-Content -LiteralPath $spec.sdk.manifest.path -Raw|ConvertFrom-Json
-    $probe=Join-Path $spec.sdk.directory 'j1_application_probe.mjs'
-    if(-not $manifest.files.PSObject.Properties['j1_application_probe.mjs'] -or
-        (Get-FileHash -LiteralPath $probe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $manifest.files.'j1_application_probe.mjs'){
-        throw 'Current SDK has no authenticated J1 application collector'
-    }
-    $prefix=Join-Path $Directory ('j1-application-'+$Operation)
-    $request=$prefix+'-request.json';$result=$prefix+'-result.json';$process=$prefix+'-process.json'
-    foreach($path in @($request,$result,$process)){if(Test-Path -LiteralPath $path){throw 'J1 application observation already exists'}}
-    [IO.File]::WriteAllText($request,(@{schema=1;account=$Account;runtime=$Runtime;operation=$Operation}|ConvertTo-Json -Depth 8),[Text.UTF8Encoding]::new($false))
-    $info=[Diagnostics.ProcessStartInfo]::new();$info.FileName=$spec.node.path
-    $info.Arguments='"'+$probe+'" "'+$request+'" "'+$result+'"';$info.WorkingDirectory=$Directory
-    $keep=@{};foreach($key in @('SystemRoot','WINDIR','COMSPEC','PATHEXT','PROCESSOR_ARCHITECTURE','TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA')){if($info.EnvironmentVariables[$key]){$keep[$key]=$info.EnvironmentVariables[$key]}}
-    $info.EnvironmentVariables.Clear();foreach($key in $keep.Keys){$info.EnvironmentVariables[$key]=$keep[$key]}
-    $held=Invoke-FixtureProcess $info 60 -ObservationPath $process
-    if($held.ExitCode -ne 0){throw 'J1 native application collector failed; retain its original process observation'}
-    $null=Assert-J1SelectionInputs $Native
-    $pins=@{}
-    foreach($role in @('request','result','process')){
-        $path=$prefix+'-'+$role+'.json'
-        $pins[$role]=@{path=$path;sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant();bytes=(Get-Item -LiteralPath $path).Length}
-    }
-    return $pins
-}
-function Get-J1NativePayloadObservation($Native,[string]$Directory) {
-    Assert-FixtureMutationSafe
-    $compiled=$Native.selected_app_readback.comfyui
-    if($compiled.variant -cne 'oa-comfyui-native' -or -not @($compiled.native_files).Count -or
-        $compiled.native.identity.version -cnotmatch '^[A-Za-z0-9._-]{1,64}$' -or $compiled.native.identity.version -cin @('.','..')){
-        throw 'Authenticated native Comfy payload projection required'
-    }
-    $root=Join-Path (Get-ProfileFolder LocalApplicationData) ('OA\a\cu\'+$compiled.native.identity.version)
-    $spec=Assert-J1SelectionInputs $Native
-    $probe=Get-SelectedIdentityProbe ([pscustomobject]@{sdk_smokes=$spec.sdk})
-    $request=Join-Path $Directory 'j1-native-payload-request.json';$result=Join-Path $Directory 'j1-native-payload-result.json';$process=Join-Path $Directory 'j1-native-payload-process.json'
-    foreach($path in @($request,$result,$process)){if(Test-Path -LiteralPath $path){throw 'Native Comfy payload observation already exists'}}
-    [IO.File]::WriteAllText($request,(@{schema=1;root=$root;files=$compiled.native_files}|ConvertTo-Json -Depth 8),[Text.UTF8Encoding]::new($false))
-    $info=[Diagnostics.ProcessStartInfo]::new();$info.FileName=$probe.helper.path
-    $info.Arguments='--payload-observation "'+$request+'" "'+$result+'"';$info.WorkingDirectory=$Directory
-    $held=Invoke-FixtureProcess $info 150 -ObservationPath $process
-    if($held.ExitCode -ne 0){throw 'Native Comfy payload observer refused; retain its original OS process record'}
-    $null=Assert-J1SelectionInputs $Native
-    $pins=@{}
-    foreach($role in @('request','result','process')){
-        $path=Join-Path $Directory ('j1-native-payload-'+$role+'.json')
-        $pins[$role]=@{path=$path;sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant();bytes=(Get-Item -LiteralPath $path).Length}
-    }
-    return $pins
-}
-function Invoke-J1NativePhase($Session,[string]$Directory,[string]$Phase) {
-    if($Phase -cnotin @('setup','recovery','remove')){throw 'Unknown native Comfy lifecycle phase'}
-    Assert-FixtureMutationSafe
-    $native=Get-Content -LiteralPath $Session.native_request.path -Raw|ConvertFrom-Json
-    $null=Assert-J1NativeInputs $native
-    $root=Join-Path $Directory ('comfy-'+$Phase)
-    if(Test-Path -LiteralPath $root){throw 'Native Comfy lifecycle phase already exists; retain original evidence'}
-    New-Item -ItemType Directory -Path $root|Out-Null
-    $request=Join-Path $root 'core-request.json'
-    $phaseSession=$Session.Clone();$phaseSession.evidence_directory=$root;$phaseSession.native_comfy_phase=$Phase
-    $phaseSession|ConvertTo-Json -Depth 40|Set-Content -LiteralPath $request -Encoding UTF8
-    $null=Assert-SelectedAppFile $Session.core.python;$null=Assert-SelectedAppFile $Session.core.helper
-    Invoke-Bounded $Session.core.python.path @('-B',('"'+$Session.core.helper.path+'"'),'--adopter-journey-request',('"'+$request+'"')) 390 -ObservationPath (Join-Path $root 'adopter-process.json')
-    $result=Join-Path $root 'adopter-journey-result.json'
-    $value=Get-Content -LiteralPath $result -Raw|ConvertFrom-Json
-    if($value.result -cne 'partial' -or -not $value.owned_children_exited -or $value.native_comfy_lifecycle.phase -cne $Phase -or
-        $value.native_request.sha256 -cne $Session.native_request.sha256 -or $value.core.helper.sha256 -cne $Session.core.helper.sha256){
-        throw 'Native Comfy lifecycle source/process result differs'
-    }
-    foreach($child in @($value.commands|Where-Object{$_.pid})){
-        if(-not $child.exited -or (Get-CimInstance Win32_Process -Filter ('ProcessId='+$child.pid))){throw 'Native Comfy phase child closure unknown'}
-    }
-    return @{path=$result;sha256=(Get-FileHash -LiteralPath $result -Algorithm SHA256).Hash.ToLowerInvariant();bytes=(Get-Item -LiteralPath $result).Length}
-}
-function Assert-J1NativeInputs($Native) {
-    $spec=Assert-J1SelectionInputs $Native
-    $manifest=Get-Content -LiteralPath $spec.sdk.manifest.path -Raw|ConvertFrom-Json
-    foreach($name in @('j1_application_probe.mjs','j1_comfy_frontend.test.mjs','go_probe.go')){
-        $pin=$manifest.files.PSObject.Properties[$name]
-        $path=Join-Path $spec.sdk.directory $name
-        if(-not $pin -or $pin.Value -cnotmatch '^[0-9a-f]{64}$' -or
-            (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $pin.Value){
-            throw ('Current authenticated native J1 SDK collector missing or changed: '+$name)
-        }
-    }
-    return $spec
-}
-function Get-J1ComfyProcessPins($Native,[switch]$Walkthrough) {
-    $compiled=$Native.selected_app_readback.comfyui
-    $root=Join-Path (Get-ProfileFolder LocalApplicationData) ('OA\a\cu\'+$compiled.native.identity.version)
-    $roles=@{application=$compiled.native.identity.programs.application;backend='oa-backend/standalone-env/python.exe'}
-    foreach($role in @('application','backend')){
-        if($Walkthrough -and ($roles[$role] -cnotmatch '^[A-Za-z0-9._/-]+\.exe$' -or
-            @($roles[$role] -split '/'|Where-Object{$_ -cin @('','.','..')}).Count)){throw 'Native Comfy process role path is invalid'}
-        $pin=@($compiled.native_files|Where-Object{$_.id -ceq $roles[$role]})
-        if($pin.Count -ne 1){throw 'Native Comfy process role missing from original payload'}
-        @{role=$role;path=(Join-Path $root $roles[$role]);sha256=$pin[0].sha256;bytes=$pin[0].bytes}
-    }
-}
-function Assert-J1ComfyFreshBirth([DateTime]$Birth,[DateTime]$PinnedAfter) {
-    if($Birth.ToUniversalTime() -le $PinnedAfter.ToUniversalTime()){
-        throw 'Native Comfy occurrence predates the held RC files. Close it before starting the walkthrough.'
-    }
-}
-function Get-J1NativeProcesses($Native,[DateTime]$Started,[switch]$Walkthrough,$Pins) {
-    if($Walkthrough){
-        if($Mode -cne 'ComfyCancelReadback'){throw 'Owner Comfy observation requires the read-only walkthrough mode'}
-        $session=[Diagnostics.Process]::GetCurrentProcess().SessionId
-    }else{
-        Assert-FixtureMutationSafe
-        $session=$script:fixtureOwner.session
-    }
-    $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    if(-not $Walkthrough -and $sid -cne $script:fixtureOwner.sid){throw 'Native Comfy process owner differs from disposable account'}
-    if(-not $Pins){$Pins=@(Get-J1ComfyProcessPins $Native -Walkthrough:$Walkthrough)}
-    $held=@()
-    try {
-        foreach($pin in $Pins){
-            $path=$pin.path
-            $rows=@(Get-CimInstance Win32_Process -Filter "Name='launch-helper.exe' OR Name='python.exe'" -ErrorAction Stop|Where-Object{$_.ExecutablePath -ieq $path})
-            if($Walkthrough -and -not $rows.Count){foreach($entry in $held){$entry.handle.Dispose()};return}
-            if($rows.Count -ne 1){throw 'Native Comfy process missing or ambiguous; no absence is inferred'}
-            $row=$rows[0]
-            if($Walkthrough){Assert-J1ComfyFreshBirth $row.CreationDate $Started}
-            if((Get-ProcessOwnerSid $row) -cne $sid -or $row.CreationDate.ToUniversalTime() -lt $Started.ToUniversalTime() -or
-                [int]$row.SessionId -ne $session){throw 'Native Comfy process is not the selected account and session occurrence'}
-            $null=Assert-SelectedAppFile $pin
-            $process=Get-Process -Id $row.ProcessId -ErrorAction Stop
-            try {
-                $null=$process.Handle
-                $current=@(Get-CimInstance Win32_Process -Filter ('ProcessId='+$row.ProcessId) -ErrorAction Stop)
-                if($process.HasExited -or $current.Count -ne 1 -or $current[0].CreationDate -ne $row.CreationDate -or
-                    $current[0].ExecutablePath -ine $path -or (Get-ProcessOwnerSid $current[0]) -cne $sid){throw 'Native Comfy process changed while holding its occurrence'}
-                if($Walkthrough){Assert-J1ComfyFreshBirth $process.StartTime $Started}
-                $identity=if(-not $Walkthrough){Get-SelectedFileIdentity $path}
-                $held+=@{role=$pin.role;pid=[int]$row.ProcessId;parent=[int]$row.ParentProcessId;birth=$row.CreationDate.ToUniversalTime().ToString('o');
-                    handle_birth=$process.StartTime.ToUniversalTime().ToString('o');session=[int]$row.SessionId;sid=$sid;path=$path;
-                    command=[string]$row.CommandLine;sha256=$pin.sha256;bytes=$pin.bytes;identity=$identity;handle=$process}
-            }catch{$process.Dispose();throw}
-        }
-        if($held[1].parent -ne $held[0].pid){throw 'Native Comfy backend is not the exact held application child'}
-        return ,$held
-    }catch{foreach($entry in $held){$entry.handle.Dispose()};throw}
-}
-function Close-J1NativeProcesses($Held) {
-    Assert-FixtureMutationSafe
-    $gui=@($Held|Where-Object{$_.role -ceq 'application'})
-    if($gui.Count -ne 1){throw 'One held native Comfy window occurrence required'}
-    foreach($entry in $Held){
-        if($entry.handle.StartTime.ToUniversalTime().ToString('o') -cne $entry.handle_birth -or
-            (Get-SelectedFileIdentity $entry.path) -cne $entry.identity -or
-            (Get-FileHash -LiteralPath $entry.path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $entry.sha256){throw 'Native Comfy occurrence/image changed before its ordinary Close action'}
-    }
-    if(-not $gui[0].handle.HasExited -and -not $gui[0].handle.CloseMainWindow()){throw 'Native Comfy did not accept its own window Close action'}
-    foreach($entry in $Held){if(-not $entry.handle.WaitForExit(30000)){throw 'Native Comfy occurrence did not close; retain installation without forced termination'}}
-}
-function Assert-J1ComfyListener($Held,[switch]$Starting) {
-    $backend=@($Held|Where-Object{$_.role -ceq 'backend'})
-    if($backend.Count -ne 1){throw 'One held native Comfy backend required'}
-    $errors=if($Starting){'SilentlyContinue'}else{'Stop'}
-    $rows=@(Get-NetTCPConnection -State Listen -LocalPort 8188 -ErrorAction $errors)
-    if($Starting -and -not $rows.Count){return}
-    if($rows.Count -ne 1 -or $rows[0].LocalAddress -cne '127.0.0.1' -or
-        $rows[0].OwningProcess -ne $backend[0].pid){throw 'Native Comfy loopback listener differs from held backend'}
-    foreach($entry in $Held){
-        $entry.handle.Refresh()
-        if($entry.handle.HasExited -or $entry.handle.StartTime.ToUniversalTime().ToString('o') -cne $entry.handle_birth){throw 'Native Comfy occurrence exited during listener observation'}
-    }
-    return @{address=[string]$rows[0].LocalAddress;port=[int]$rows[0].LocalPort;pid=[int]$rows[0].OwningProcess}
-}
-function Get-J1NativeInstanceObservation($Held,[string]$Directory) {
-    Assert-FixtureMutationSafe
-    if($Mode -cne 'User' -or -not $script:fixtureOwner.nonadmin -or $script:fixtureOwner.sid -cne $ExpectedSid){
-        throw 'Native Comfy models-root observation requires the disposable fixture owner'
-    }
-    $listener=Assert-J1ComfyListener $Held
-    $backend=@($Held|Where-Object{$_.role -ceq 'backend'})[0]
-    $models=Join-Path $script:fixtureOwner.local_app_data 'OpenAbstractions\ComfyUI\models'
-    $before=Get-SelectedFileIdentity $models -Directory
-    $current=@(Get-CimInstance Win32_Process -Filter ('ProcessId='+$backend.pid) -ErrorAction Stop)
-    if($current.Count -ne 1 -or
-        $current[0].CreationDate.ToUniversalTime().ToString('o') -cne $backend.birth -or
-        $current[0].ExecutablePath -cne $backend.path -or $current[0].CommandLine -cne $backend.command){
-        throw 'Native Comfy backend changed during models-root observation'
-    }
-    $after=Get-SelectedFileIdentity $models -Directory
-    $null=Assert-J1ComfyListener $Held
-    if($before -cne $after){throw 'Native Comfy models-root file identity changed'}
-    $modelsRoot=@{path=$models;kind='directory';identity_before=$before;identity_after=$after}
-    $processes=@(foreach($entry in $Held){
-        @{role=$entry.role;pid=$entry.pid;parent=$entry.parent;birth=$entry.birth;handle_birth=$entry.handle_birth;
-          session=$entry.session;sid=$entry.sid;path=$entry.path;command=$entry.command;sha256=$entry.sha256;identity=$entry.identity}
-    })
-    $pictures=Get-ProfileFolder MyPictures
-    $path=Join-Path $Directory 'j1-comfy-instance.json'
-    if(Test-Path -LiteralPath $path){throw 'Native Comfy instance observation already exists'}
-    [IO.File]::WriteAllText($path,(@{schema=1;processes=$processes;listener=$listener;pictures=$pictures;
-        models_root=$modelsRoot;observed_at=[DateTime]::UtcNow.ToString('o')}|ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false))
-    return @{path=$path;sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant();bytes=(Get-Item -LiteralPath $path).Length}
-}
-function Get-J1ComfyFrontendPin($Native) {
-    $compiled=$Native.selected_app_readback.comfyui
-    $relative='oa-backend/ComfyUI/custom_nodes/abstraction_downloads/web/oa_downloads.js'
-    $expected=@($compiled.native_files|Where-Object{$_.id -ceq $relative})
-    if($compiled.variant -cne 'oa-comfyui-native' -or $expected.Count -ne 1 -or
-        $compiled.native.identity.version -cnotmatch '^[A-Za-z0-9._-]{1,64}$' -or $compiled.native.identity.version -cin @('.','..')){throw 'Original native Comfy frontend member required'}
-    $root=Join-Path (Get-ProfileFolder LocalApplicationData) ('OA\a\cu\'+$compiled.native.identity.version)
-    return @{path=(Join-Path $root $relative);sha256=$expected[0].sha256;bytes=$expected[0].bytes}
-}
-function Invoke-J1FrontendCollection($Native,[string]$Directory) {
-    Assert-FixtureMutationSafe
-    $frontend=Get-J1ComfyFrontendPin $Native
-    $null=Assert-SelectedAppFile $frontend
-    $identity=Get-SelectedFileIdentity $frontend.path
-    $spec=Assert-J1SelectionInputs $Native
-    $manifest=Get-Content -LiteralPath $spec.sdk.manifest.path -Raw|ConvertFrom-Json
-    $corpus=Join-Path $spec.sdk.directory 'j1_comfy_frontend.test.mjs'
-    if(-not $manifest.files.PSObject.Properties['j1_comfy_frontend.test.mjs'] -or
-        (Get-FileHash -LiteralPath $corpus -Algorithm SHA256).Hash.ToLowerInvariant() -cne $manifest.files.'j1_comfy_frontend.test.mjs'){throw 'Authenticated current Comfy frontend corpus required'}
-    $cases=@("unsaved canvas changes go through ComfyUI's own confirmation",
-        'a frontend without a workflow store counts as unsaved: confirm, or keep the canvas',
-        'graph digest mismatch refuses the load without changing the canvas',
-        'a second click while the workflow loads reads and loads it once')
-    $pattern='^('+($cases -join '|')+')$'
-    $request=Join-Path $Directory 'j1-comfy-frontend-request.json';$result=Join-Path $Directory 'j1-comfy-frontend.tap';$process=Join-Path $Directory 'j1-comfy-frontend-process.json'
-    foreach($path in @($request,$result,$process)){if(Test-Path -LiteralPath $path){throw 'Comfy frontend observation already exists'}}
-    $corpusPin=@{path=$corpus;sha256=(Get-FileHash -LiteralPath $corpus -Algorithm SHA256).Hash.ToLowerInvariant();bytes=(Get-Item -LiteralPath $corpus).Length}
-    [IO.File]::WriteAllText($request,(@{schema=1;source_sha=$Native.core.source_sha;frontend=$frontend;identity=$identity;corpus=$corpusPin;cases=$cases}|ConvertTo-Json -Depth 8),[Text.UTF8Encoding]::new($false))
-    $info=[Diagnostics.ProcessStartInfo]::new();$info.FileName=$spec.node.path
-    $info.Arguments='--test --test-reporter=tap "--test-name-pattern='+$pattern+'" "'+$corpus+'"';$info.WorkingDirectory=$Directory
-    $keep=@{};foreach($key in @('SystemRoot','WINDIR','COMSPEC','PATHEXT','PROCESSOR_ARCHITECTURE','TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA')){if($info.EnvironmentVariables[$key]){$keep[$key]=$info.EnvironmentVariables[$key]}}
-    $info.EnvironmentVariables.Clear();foreach($key in $keep.Keys){$info.EnvironmentVariables[$key]=$keep[$key]}
-    $info.EnvironmentVariables['OA_COMFYUI_FRONTEND_UNDER_TEST']=$frontend.path
-    $info.EnvironmentVariables['OA_COMFYUI_FRONTEND_SHA256']=$frontend.sha256
-    $held=Invoke-FixtureProcess $info 45 -ObservationPath $process
-    [IO.File]::WriteAllText($result,$held.Output,[Text.UTF8Encoding]::new($false))
-    if($held.ExitCode -ne 0 -or $held.Diagnostics -or $held.Output -notmatch '(?m)^# pass 4\r?$' -or $held.Output -notmatch '(?m)^# fail 0\r?$'){
-        throw 'Installed-byte Comfy frontend gating corpus did not complete all four cases'
-    }
-    $null=Assert-J1SelectionInputs $Native;$null=Assert-SelectedAppFile $frontend
-    if((Get-SelectedFileIdentity $frontend.path) -cne $identity){throw 'Installed Comfy frontend identity changed during corpus'}
-    $pins=@{}
-    foreach($role in @('request','process','result')){
-        $path=if($role -ceq 'result'){$result}else{Join-Path $Directory ('j1-comfy-frontend-'+$role+'.json')}
-        $pins[$role]=@{path=$path;sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant();bytes=(Get-Item -LiteralPath $path).Length}
-    }
-    return $pins
-}
-function ConvertFrom-J1ComfyJobs($Body) {
-    if($Body.complete -isnot [bool] -or -not $Body.complete -or $Body.outcome -cne 'page' -or
-        $Body.operations -isnot [array] -or $Body.operations.Count -gt 1024){throw 'Complete Comfy Jobs inventory required'}
-    $rows=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
-    $keys=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    foreach($snapshot in $Body.operations){
-        $receipt=$snapshot.receipt;$identity=$receipt.identity
-        $attempt=if($null -eq $identity.attempt){0}else{$identity.attempt}
-        foreach($text in @($identity.key,$identity.history_epoch,$receipt.logical_owner,$receipt.operation_id)){
-            if($text -isnot [string] -or [string]::IsNullOrWhiteSpace($text) -or $text.Length -gt 1024){throw 'Comfy Jobs identity is incomplete'}
-        }
-        if(($attempt -isnot [int] -and $attempt -isnot [long]) -or $attempt -lt 0 -or
-            $snapshot.state -cnotin @('pending','running','transferred','complete','failed','cancelled')){throw 'Comfy Jobs attempt or state is invalid'}
-        $key=ConvertTo-Json -Compress -InputObject @($identity.key,$identity.history_epoch,[long]$attempt,$receipt.logical_owner)
-        if(-not $keys.Add($key) -or $rows.ContainsKey($receipt.operation_id)){throw 'Comfy Jobs inventory repeats an identity'}
-        $rows.Add($receipt.operation_id,[ordered]@{key=$identity.key;history_epoch=$identity.history_epoch;attempt=[long]$attempt;
-            logical_owner=$receipt.logical_owner;operation_id=$receipt.operation_id;state=$snapshot.state;label=[string]$snapshot.label})
-    }
-    return ,$rows
-}
-function Get-J1ComfyCancelRow($Before,$Current,$Selected) {
-    foreach($id in $Before.Keys){
-        if(-not $Current.ContainsKey($id)){throw 'An original Comfy Jobs row disappeared'}
-        foreach($name in @('key','history_epoch','attempt','logical_owner')){
-            if($Current[$id][$name] -cne $Before[$id][$name]){throw 'An original Comfy Jobs identity changed'}
-        }
-    }
-    $new=@($Current.Keys|Where-Object{-not $Before.ContainsKey($_)})
-    if($new.Count -gt 1 -or ($Selected -and $new.Count -ne 1)){throw 'Expected exactly one new Comfy Jobs row'}
-    if(-not $new.Count){return}
-    $row=$Current[$new[0]]
-    if($row.key -cnotmatch '^comfyui-video-[0-9a-f]{32}$' -or $row.attempt -ne 0 -or $row.label -cne 'ComfyUI video'){
-        throw 'The new Comfy Jobs row is not an original video request'
-    }
-    if($Selected){
-        foreach($name in @('key','history_epoch','attempt','logical_owner','operation_id')){
-            if($row[$name] -cne $Selected[$name]){throw 'The selected video Jobs identity changed'}
-        }
-    }
-    return $row
-}
-function Read-J1ComfyJobs($Client,$Held,[int]$Milliseconds) {
-    $null=Assert-J1ComfyListener $Held
-    $cancel=[Threading.CancellationTokenSource]::new($Milliseconds)
-    $response=$null
-    try{
-        $response=$Client.GetAsync('http://127.0.0.1:8188/abstraction/jobs',
-            [Net.Http.HttpCompletionOption]::ResponseContentRead,$cancel.Token).GetAwaiter().GetResult()
-        if([int]$response.StatusCode -ne 200){throw 'Comfy Jobs GET did not return a complete response'}
-        $body=$response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
-        $null=Assert-J1ComfyListener $Held
-        $value=([Text.UTF8Encoding]::new($false,$true)).GetString($body)|ConvertFrom-Json
-        return ,(ConvertFrom-J1ComfyJobs $value)
-    }finally{
-        if($response){$response.Dispose()}
-        $cancel.Dispose()
-    }
-}
-function Watch-J1ComfyCancel($Before,$Record,[scriptblock]$Read,[int]$Seconds) {
-    $clock=[Diagnostics.Stopwatch]::StartNew();$selected=$null
-    while($clock.Elapsed.TotalSeconds -lt $Seconds){
-        $remaining=[int][Math]::Max(1,$Seconds*1000-$clock.ElapsedMilliseconds)
-        $current=& $Read ([Math]::Min(12000,$remaining))
-        $Record.after=@($current.Values|Sort-Object operation_id -CaseSensitive)
-        $Record.after_at=[DateTime]::UtcNow.ToString('o')
-        if($clock.Elapsed.TotalSeconds -ge $Seconds){break}
-        $row=Get-J1ComfyCancelRow $Before $current $selected
-        if($row){
-            if(-not $selected){$selected=$row}
-            if($row.state -ceq 'running' -and -not $Record.running){
-                $Record.running=$row;$Record.running_at=$Record.after_at
-                Write-Host 'Running observed. Click Cancel for this video in the Jobs sidebar now.'
-            }elseif($row.state -ceq 'cancelled'){
-                if(-not $Record.running){throw 'Cancellation was visible before a matching running job was observed'}
-                $Record.result='cancelled';$Record.reason=$null;return
-            }elseif($row.state -cin @('transferred','complete','failed')){
-                throw ('The selected video reached '+$row.state+' instead of cancellation')
-            }
-        }
-        Start-Sleep -Milliseconds ([Math]::Min(600,[Math]::Max(0,$Seconds*1000-$clock.ElapsedMilliseconds)))
-    }
-    $Record.reason='Timed out before the same running video reached cancelled'
-}
-function Invoke-J1ComfyCancelReadback([string]$Request,[string]$Hash,[string]$Directory,[int]$Seconds) {
-    $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
-    if($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run the Comfy walkthrough unelevated in the account showing Jobs'}
-    if($Hash -cnotmatch '^[0-9a-f]{64}$'){throw 'An exact RC request SHA256 is required'}
-    foreach($path in @($Request,$Directory)){
-        if($path -notmatch '^[A-Za-z]:[\\/]' -or [IO.DriveInfo]::new($path.Substring(0,3)).DriveType -ne [IO.DriveType]::Fixed){
-            throw 'The RC request and evidence directory must be on a fixed local drive'
-        }
-    }
-    if(Test-Path -LiteralPath $Directory){throw 'A fresh evidence directory is required'}
-    $size=(Get-Item -LiteralPath $Request -ErrorAction Stop).Length
-    if($size -gt 4194304){throw 'RC native request exceeds the collector limit'}
-    $requestPin=@{path=$Request;sha256=$Hash;bytes=$size}
-    $null=Assert-SelectedAppFile $requestPin
-    $requestFile=[IO.File]::Open($Request,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
-    try{
-        $null=Assert-SelectedAppFile $requestPin
-        $native=Get-Content -LiteralPath $Request -Raw|ConvertFrom-Json
-    }finally{$requestFile.Dispose()}
-    if($native.core.source_sha -cnotmatch '^[0-9a-f]{40}$'){throw 'Exact RC product source required'}
-    $frontend=Get-J1ComfyFrontendPin $native
-    $parent=Get-Item -LiteralPath (Split-Path -Parent $Directory) -ErrorAction Stop
-    if(-not $parent.PSIsContainer){throw 'Evidence directory parent must be an existing directory'}
-    while($parent){
-        if($parent.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Evidence directory ancestor is redirected'}
-        $parent=$parent.Parent
-    }
-    $null=New-Item -ItemType Directory -Path $Directory -ErrorAction Stop
-    $output=Join-Path $Directory 'comfy-video-cancel.json'
-    $record=[ordered]@{schema=1;result='unproven';source_sha=$native.core.source_sha;request_sha256=$Hash;frontend=$frontend;pinned_after=$null;
-        listener=$null;processes=@();before=$null;before_at=$null;running=$null;running_at=$null;after=$null;after_at=$null;
-        reason='walkthrough incomplete'}
-    $held=@();$files=@();$client=$null
-    try{
-        $processPins=@(Get-J1ComfyProcessPins $native -Walkthrough)
-        foreach($pin in @($frontend)+$processPins){
-            $null=Assert-SelectedAppFile $pin
-            $files+=[IO.File]::Open($pin.path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
-            $null=Assert-SelectedAppFile $pin
-        }
-        $pinned=[DateTime]::UtcNow;$record.pinned_after=$pinned.ToString('o')
-        Write-Host 'RC files are pinned. Open installed ComfyUI now. Wait for the baseline before queueing.'
-        $activation=[Diagnostics.Stopwatch]::StartNew()
-        while($activation.Elapsed.TotalSeconds -lt 90 -and -not $record.listener){
-            if(-not $held){$held=Get-J1NativeProcesses $native $pinned -Walkthrough -Pins $processPins}
-            if($held){$record.listener=Assert-J1ComfyListener $held -Starting}
-            if(-not $record.listener){Start-Sleep -Milliseconds 400}
-        }
-        if(-not $record.listener){throw 'Fresh RC Comfy activation did not reach its held listener within 90 seconds'}
-        $record.processes=@(foreach($entry in $held){
-            @{role=$entry.role;pid=$entry.pid;parent=$entry.parent;birth=$entry.handle_birth;sha256=$entry.sha256;bytes=$entry.bytes}
-        })
-        Add-Type -AssemblyName System.Net.Http
-        $handler=[Net.Http.HttpClientHandler]::new();$handler.AllowAutoRedirect=$false;$handler.UseProxy=$false
-        $client=[Net.Http.HttpClient]::new($handler)
-        $client.MaxResponseContentBufferSize=2097152
-        $before=Read-J1ComfyJobs $client $held 12000
-        $record.before=@($before.Values|Sort-Object operation_id -CaseSensitive)
-        $record.before_at=[DateTime]::UtcNow.ToString('o')
-        Write-Host 'Baseline captured. Queue one OA video job in ComfyUI. Answer any first-use question in person and wait for the collector to show Running.'
-        Watch-J1ComfyCancel $before $record {param($milliseconds) Read-J1ComfyJobs $client $held $milliseconds} $Seconds
-    }catch{
-        $record.reason=$_.Exception.Message
-    }finally{
-        if($client){$client.Dispose()}
-        foreach($file in $files){$file.Dispose()}
-        foreach($entry in $held){$entry.handle.Dispose()}
-        $stream=[IO.File]::Open($output,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-        try{
-            $data=[Text.UTF8Encoding]::new($false).GetBytes(($record|ConvertTo-Json -Depth 12))
-            $stream.Write($data,0,$data.Length)
-        }finally{$stream.Dispose()}
-    }
-    if($record.result -cne 'cancelled'){throw ('Comfy video cancellation unproven: '+$record.reason+'. Evidence: '+$output)}
-    return $output
-}
-function Get-J1GpuObservation([Diagnostics.Process]$Process) {
-    # OS cumulative compute-engine time is an execution observation. Merely
-    # finding a GPU/device or reading Comfy system_stats supplies no GPU proof.
-    Assert-FixtureMutationSafe
-    $Process.Refresh()
-    if($Process.HasExited){throw 'J1 owned Comfy process exited before GPU observation'}
-    $birth=$Process.StartTime.ToUniversalTime().ToString('o')
-    $image=$Process.MainModule.FileName
-    $identity=Get-SelectedFileIdentity $image
-    $rows=@(Get-CimInstance -ClassName Win32_PerfRawData_GPUPerformanceCounters_GPUEngine -Filter ("Name LIKE 'pid_"+$Process.Id+"_%'") -ErrorAction Stop)
-    if($rows.Count -gt 128){throw 'J1 GPU observation exceeds owned process bound'}
-    $counters=@()
-    foreach($row in $rows){
-        if($row.Name -cnotmatch ('^pid_'+$Process.Id+'_luid_[0-9A-Fa-fx]+_[0-9A-Fa-fx]+_phys_[0-9]+_eng_[0-9]+_engtype_(?:Compute|Compute_[0-9]+)$')){continue}
-        $counters+=@{name=[string]$row.Name;running_time=[string]$row.RunningTime;timestamp=[string]$row.Timestamp_PerfTime;frequency=[string]$row.Frequency_PerfTime}
-    }
-    $Process.Refresh()
-    if($Process.HasExited -or $Process.StartTime.ToUniversalTime().ToString('o') -cne $birth -or
-        $Process.MainModule.FileName -cne $image -or (Get-SelectedFileIdentity $image) -cne $identity){throw 'J1 GPU actor changed during OS observation'}
-    return @{pid=$Process.Id;creation_utc=$birth;image=@{path=$image;identity=$identity;sha256=(Get-FileHash -LiteralPath $image -Algorithm SHA256).Hash.ToLowerInvariant();bytes=(Get-Item -LiteralPath $image).Length};counters=$counters;observed_at=[DateTime]::UtcNow.ToString('o')}
-}
 function Get-SelectedFileIdentity([string]$Path,[switch]$Directory,$HeldSourceRequest) {
     if(-not $script:SelectedFileIdentityProbe -or -not [IO.Path]::IsPathRooted($Path) -or $Path.Contains('"') -or $Path -match '[\r\n]'){throw 'Selected canonical SDK identity probe and absolute safe path required'}
     $probe=$script:SelectedFileIdentityProbe
@@ -2072,11 +1640,6 @@ function Install-SelectedAppChain($Plans,[string]$Evidence,[string]$RequestPath)
         source_sha=$native.source_sha;tool_source=$native.tool_source;runtime_sha256=$native.runtime_sha256
         native_request=@{path=$RequestPath;sha256=(Get-FileHash -LiteralPath $RequestPath -Algorithm SHA256).Hash.ToLowerInvariant();bytes=(Get-Item -LiteralPath $RequestPath).Length}}
     foreach($plan in $Plans) {
-        if($plan.native){
-            $journal.apps+=@{id=$plan.app.id;package=$plan.app;root=$plan.root;native=$true;native_pending=$true;install_attempted=$false;installed=$false;steps=@()}
-            $journal|ConvertTo-Json -Depth 40|Set-Content -LiteralPath $Evidence -Encoding UTF8
-            continue
-        }
         $installer=New-Object -ComObject WindowsInstaller.Installer
         if(@($installer.ProductsEx($plan.compiled.product_code,'',7)).Count){throw 'Preexisting application integration is protected'}
         $row=@{id=$plan.app.id;product_code=$plan.compiled.product_code;upgrade_code=$plan.compiled.upgrade_code;package=$plan.app;measured_components=$plan.files;install_attempted=$false;installed=$false;host_owned=$false;steps=@()}
@@ -2158,16 +1721,6 @@ function Remove-SelectedAppChain($Plans,[string]$Evidence) {
             $plan=@($Plans|Where-Object{$_.app.id -ceq $row.id})
             if($plan.Count -ne 1){throw 'Selected application cleanup identity differs'}
             $plan=$plan[0]
-            if($row.native) {
-                if(-not $plan.native -or $row.package.delivery.binary.sha256 -cne $plan.app.delivery.binary.sha256 -or
-                    $row.root -cne $plan.root){throw 'Native application cleanup differs from original delivery'}
-                # A partial setup has no removal authority. Retain its state for
-                # reconciliation rather than inventing ownership from a path.
-                if($row.install_attempted -and -not $row.removed){throw 'Native lifecycle did not confirm its source-owned removal; retain state'}
-                if(Test-Path -LiteralPath $row.root){throw 'Native application root survived its ordinary lifecycle removal'}
-                $row|Add-Member -NotePropertyName restored -NotePropertyValue $true -Force
-                continue
-            }
             if($plan.compiled.product_code -cne $row.product_code){throw 'Selected application cleanup product differs'}
             if($row.install_attempted) {
                 $null=Assert-SelectedAppFile $plan.app
@@ -2217,7 +1770,6 @@ function Remove-SelectedAppChain($Plans,[string]$Evidence) {
     if($failures.Count){throw ('Selected app restoration incomplete: '+($failures -join ' | '))}
 }
 function Assert-NativeCore([string]$Central, [string]$Tools, [string]$PythonPath, [string]$RequestPath) {
-    $nativeHeld=$null
     $native = Get-Content -LiteralPath $RequestPath -Raw | ConvertFrom-Json
     $privateSandbox=$native.kind -ceq 'sandbox_upgrade' -and $native.proof_scope -ceq 'PRIVATE/SOURCE-BOUND' -and $native.release_sdk_eligible -eq $false -and ([Security.Principal.WindowsIdentity]::GetCurrent().Name.Split('\')[-1]) -ieq 'WDAGUtilityAccount'
     if (($native.kind -ne 'local_msi' -and -not $privateSandbox) -or -not $native.core -or $native.core.source_sha -ne $native.source_sha) {
@@ -2262,49 +1814,11 @@ function Assert-NativeCore([string]$Central, [string]$Tools, [string]$PythonPath
         $cli=$native.fixture_program
         if(-not $cli -or -not $cli.path -or $cli.sha256 -notmatch '^[0-9a-f]{64}$' -or [int64]$cli.bytes -le 0){throw 'J1 pinned official OpenCode fixture program required'}
         $program=@{path=$cli.path;sha256=$cli.sha256;bytes=[int64]$cli.bytes}
-        $selectionDirectory=$directory
-        if(@($chain.apps|Where-Object{$_.native}).Count){
-            $selectionDirectory=Join-Path $directory 'comfy-bootstrap'
-            New-Item -ItemType Directory -Path $selectionDirectory|Out-Null
-        }
         if($privateSandbox){
             if(-not $native.private_selection){throw 'Private Sandbox needs the existing installed operator selection projection'}
             $session.observations.private_selection=$native.private_selection
         }else{
-            $session.observations.j1_selection=Invoke-J1SelectionCollection $native $program $session.runtime $chain.fixture_owner.sid $selectionDirectory
-        }
-        if(@($chain.apps|Where-Object{$_.native}).Count) {
-            $null=Assert-J1NativeInputs $native
-            $rows=@($chain.apps|Where-Object{$_.native -and $_.id -ceq 'comfyui'})
-            if($rows.Count -ne 1){throw 'One original native Comfy lifecycle required'}
-            $row=$rows[0]
-            $row.install_attempted=$true
-            $chain|ConvertTo-Json -Depth 40|Set-Content -LiteralPath (Join-Path (Get-Location) 'selected-app-chain.json') -Encoding UTF8
-            $setup=Invoke-J1NativePhase $session $directory 'setup'
-            $row|Add-Member -NotePropertyName setup_result -NotePropertyValue $setup -Force
-            $session.observations.j1_native_payload=Get-J1NativePayloadObservation $native $directory
-            $payload=Get-Content -LiteralPath $session.observations.j1_native_payload.result.path -Raw|ConvertFrom-Json
-            $row|Add-Member -NotePropertyName files -NotePropertyValue @($payload.files) -Force
-            $row|Add-Member -NotePropertyName root_identity -NotePropertyValue $payload.root_identity -Force
-            $row.installed=$true;$row.native_pending=$false
-            $chain|ConvertTo-Json -Depth 40|Set-Content -LiteralPath (Join-Path (Get-Location) 'selected-app-chain.json') -Encoding UTF8
-            # Setup owns the person's model question and preparation. Observe
-            # current saved policy/eligibility again after that native step.
             $session.observations.j1_selection=Invoke-J1SelectionCollection $native $program $session.runtime $chain.fixture_owner.sid $directory
-            $session.observations.j1_application=@{}
-            $session.observations.j1_application.observe=Invoke-J1ApplicationCollection $native $session.runtime $chain.fixture_owner.sid $directory 'observe'
-            $activatedAt=[DateTime]::UtcNow
-            $session.observations.j1_application.activate=Invoke-J1ApplicationCollection $native $session.runtime $chain.fixture_owner.sid $directory 'activate'
-            $nativeHeld=Get-J1NativeProcesses $native $activatedAt
-            try {
-                $session.observations.j1_comfy_instance=Get-J1NativeInstanceObservation $nativeHeld $directory
-                $session.observations.j1_comfy_frontend=Invoke-J1FrontendCollection $native $directory
-                $session.observations.j1_application.graph=Invoke-J1ApplicationCollection $native $session.runtime $chain.fixture_owner.sid $directory 'graph'
-            } catch {
-                try {Close-J1NativeProcesses $nativeHeld} finally {foreach($entry in $nativeHeld){$entry.handle.Dispose()};$nativeHeld=$null}
-                throw
-            }
-            $chain|ConvertTo-Json -Depth 40|Set-Content -LiteralPath (Join-Path (Get-Location) 'selected-app-chain.json') -Encoding UTF8
         }
     }
     $session | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $request -Encoding UTF8
@@ -2314,43 +1828,9 @@ function Assert-NativeCore([string]$Central, [string]$Tools, [string]$PythonPath
             throw 'Automated adopter journey requires its separate source-bound selection'
         }
         $result = Join-Path $directory 'adopter-journey-result.json'
-        $sceneCompleted=$false
         try {
-            if($nativeHeld) {
-                $gpuBackend=@($nativeHeld|Where-Object{$_.role -ceq 'backend'})
-                if($gpuBackend.Count -ne 1){throw 'One held native backend required before image scene'}
-                $gpuBefore=Get-J1GpuObservation $gpuBackend[0].handle
-                [IO.File]::WriteAllText((Join-Path $directory 'j1-gpu-before.json'),($gpuBefore|ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false))
-            }
             Invoke-InstalledAdopterScene $PythonPath $native.core $request $directory
-            $sceneCompleted=$true
         } finally {
-            if($nativeHeld) {
-                try {
-                    # This observation is terminal data. It never rewrites the
-                    # immutable pre-execution request or its execution context.
-                    $gpuAfter=Get-J1GpuObservation $gpuBackend[0].handle
-                    [IO.File]::WriteAllText((Join-Path $directory 'j1-gpu-after.json'),($gpuAfter|ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false))
-                    Close-J1NativeProcesses $nativeHeld
-                    if($sceneCompleted){
-                        foreach($entry in $nativeHeld){$entry.handle.Dispose()};$nativeHeld=$null
-                        $restartDirectory=Join-Path $directory 'comfy-restarted'
-                        New-Item -ItemType Directory -Path $restartDirectory|Out-Null
-                        $restartAt=[DateTime]::UtcNow
-                        $activation=Invoke-J1ApplicationCollection $native $session.runtime $chain.fixture_owner.sid $restartDirectory 'activate'
-                        $nativeHeld=Get-J1NativeProcesses $native $restartAt
-                        try {
-                            $session.observations.j1_recovery=@{activate=$activation;instance=(Get-J1NativeInstanceObservation $nativeHeld $restartDirectory)}
-                            $recovery=Invoke-J1NativePhase $session $directory 'recovery'
-                            $row|Add-Member -NotePropertyName recovery_result -NotePropertyValue $recovery -Force
-                        } finally {Close-J1NativeProcesses $nativeHeld}
-                    }
-                    $removed=Invoke-J1NativePhase $session $directory 'remove'
-                    $row|Add-Member -NotePropertyName removal_result -NotePropertyValue $removed -Force
-                    $row|Add-Member -NotePropertyName removed -NotePropertyValue $true -Force
-                    $chain|ConvertTo-Json -Depth 40|Set-Content -LiteralPath (Join-Path (Get-Location) 'selected-app-chain.json') -Encoding UTF8
-                } finally {foreach($entry in $nativeHeld){$entry.handle.Dispose()}}
-            }
             # Retain failed/partial bytes before the ordinary lifecycle cleanup.
             if (Test-Path -LiteralPath $result -PathType Leaf) {
                 Copy-Item -LiteralPath $result -Destination (Join-Path (Split-Path -Parent $RequestPath) 'adopter-journey-result.json')
@@ -2390,7 +1870,7 @@ function Complete-UserFixtureAccount($Account, $PrimaryFailure) {
     }
 }
 function Get-UserFixtureSeconds([bool]$HasPredecessor, [bool]$HasOrdinary, [int]$Soak = 0) {
-    if ($Soak -notin @(0,3600)) { throw 'Soak duration must be zero or 3600' }
+    if ($Soak -notin @(0,300,3600)) { throw 'Soak duration must be 0, 300 or 3600' }
     $seconds = if ($HasPredecessor) { 600 } else { 300 }
     if ($HasOrdinary) { $seconds += 600 }
     if ($Soak) { $seconds += $Soak + 185 }
@@ -2471,7 +1951,7 @@ function Invoke-SameVersionFailure([string]$MsiPath, [string]$Tools, [string]$Si
     $failingPackage = Join-Path (Split-Path -Parent $MsiPath) 'failing-same-version.msi'
     if (-not (Test-Path -LiteralPath $failingPackage -PathType Leaf)) { throw 'Same-version forced-failure candidate was not prepared' }
     Invoke-InstallWithDiagnostics {
-        Invoke-Bounded msiexec.exe (Get-CandidateInstallArguments $MsiPath $false 'same-version-install.log')
+        Invoke-Bounded msiexec.exe (Get-CandidateInstallArguments $MsiPath $false 'same-version-install.log') $msiSeconds
     } { Save-ActivationFailure $Tools }
     $central = Join-Path $Tools 'openabstractions.exe'
     Assert-RuntimeReady $central same-version-before-status
@@ -2487,7 +1967,7 @@ function Invoke-SameVersionFailure([string]$MsiPath, [string]$Tools, [string]$Si
     # Manager shuts nothing down and there is no restart to observe (measured on
     # the owner's account, 2026-09-17). REINSTALLMODE=amus replaces every file,
     # as a rebuilt same-version package with different bytes does.
-    try { Invoke-Bounded msiexec.exe ((Get-CandidateInstallArguments $failingPackage $false 'failed-same-version.log') + 'REINSTALLMODE=amus') 300 }
+    try { Invoke-Bounded msiexec.exe ((Get-CandidateInstallArguments $failingPackage $false 'failed-same-version.log') + 'REINSTALLMODE=amus') $msiSeconds }
     catch { $failure = $_.Exception.Message }
     if ($failure -notmatch 'msiexec\.exe exited 1603') { throw "The same-version forced failure did not end with 1603: $failure" }
     $log = [IO.File]::ReadAllText((Join-Path (Get-Location) 'failed-same-version.log'))
@@ -2496,7 +1976,7 @@ function Invoke-SameVersionFailure([string]$MsiPath, [string]$Tools, [string]$Si
     Assert-NoUpgradeExclusion
     Assert-RuntimeReady $central same-version-after-status
     "ok: the failed same-version upgrade kept the candidate installed; Restart Manager restarted its host (pid $($previousHost.ProcessId) -> $newHost)" | Set-Content 'failed-same-version.txt'
-    Invoke-Bounded msiexec.exe @('/x', "`"$MsiPath`"", '/qn', '/norestart', '/l*v', 'same-version-uninstall.log')
+    Invoke-Bounded msiexec.exe @('/x', "`"$MsiPath`"", '/qn', '/norestart', '/l*v', 'same-version-uninstall.log') $msiSeconds
     $null = Assert-HonestRemoval 'same-version-uninstall.log' $Sid (Split-Path -Parent $Tools) 'same-version-removal-restart-manager.json'
     Assert-RuntimeRemoved $Sid 'same-version-removal-remaining.json' (Split-Path -Parent $Tools)
 }
@@ -2534,11 +2014,6 @@ function Assert-UnelevatedToken([scriptblock]$IsAdministrator = {
 # them: every per-user upgrade log proves the exclusion order and a resolved
 # folder, every removal log proves no reboot is pending, and mutated copies of
 # each real log are refused.
-if ($Mode -eq 'ComfyCancelReadback') {
-    if(-not $PSBoundParameters.ContainsKey('ResultDirectory')){throw 'Explicit fresh evidence directory required'}
-    Invoke-J1ComfyCancelReadback $NativeCoreRequest $NativeCoreRequestSHA256 $ResultDirectory $CancellationSeconds
-    exit 0
-}
 if ($Mode -eq 'CheckLogs') {
     $logs = @(
         foreach ($path in @($UpgradeLogs -split '\|' | Where-Object { $_ })) { [pscustomobject]@{ Kind = 'upgrade'; Path = $path } }
@@ -2638,7 +2113,7 @@ if ($Mode -eq 'LocalAccount') {
         $info.Arguments = $arguments -join ' '
         $info.WorkingDirectory = $directory
         $info.EnvironmentVariables['OA_FIXTURE_LOCAL_ACCOUNT'] = $sid
-        $seconds = (Get-UserFixtureSeconds ([bool]$PredecessorMsiPath) $hasOrdinary $SoakSeconds) + $localInstallExtraSeconds
+        $seconds = (Get-UserFixtureSeconds ([bool]$PredecessorMsiPath) $hasOrdinary $SoakSeconds) + $msiExtraSeconds
         $child = Invoke-FixtureProcess $info $seconds -ObservationPath (Join-Path $directory 'local-account-process.json')
         $child.Output | Set-Content -Encoding UTF8 (Join-Path $directory 'fixture.log')
         $child.Diagnostics | Set-Content -Encoding UTF8 (Join-Path $directory 'fixture.err')
@@ -2720,7 +2195,7 @@ if ($Mode -eq 'User') {
                 $predecessorArguments += "APPLICATIONFOLDER=`"$predecessorFolder`""
             }
             $predecessorAttempted = $true
-            Invoke-Bounded msiexec.exe $predecessorArguments
+            Invoke-Bounded msiexec.exe $predecessorArguments $msiSeconds
             Assert-InstalledVersion $PredecessorVersion (Get-PackageProperty $PredecessorMsiPath ProductCode)
             Assert-RetainedSentinel $sentinel $sentinelValue
             $predecessorImage = (Get-PredecessorActivation $PredecessorVersion).Images[-1]
@@ -2738,7 +2213,7 @@ if ($Mode -eq 'User') {
             if (-not (Test-Path -LiteralPath $failingPackage -PathType Leaf)) { throw 'Forced-failure candidate was not prepared' }
             $failedAt = Get-Date
             $expectedUpgradeFailure = ''
-            try { Invoke-Bounded msiexec.exe (Get-CandidateInstallArguments $failingPackage $false 'failed-upgrade.log') 300 }
+            try { Invoke-Bounded msiexec.exe (Get-CandidateInstallArguments $failingPackage $false 'failed-upgrade.log') $msiSeconds }
             catch { $expectedUpgradeFailure = $_.Exception.Message }
             if ($expectedUpgradeFailure -notmatch 'msiexec\.exe exited 1603') { throw "The forced upgrade failure did not end with 1603: $expectedUpgradeFailure" }
             Assert-PreviousProcessesExited $previousProcesses
@@ -2755,9 +2230,7 @@ if ($Mode -eq 'User') {
         } else {
             $installAttempted = $true
             Invoke-InstallWithDiagnostics {
-                $install = @{}
-                if ($localAccountChild) { $install.Seconds = $localInstallSeconds }
-                Invoke-Bounded msiexec.exe (Get-CandidateInstallArguments $MsiPath $Unscoped.IsPresent) @install
+                Invoke-Bounded msiexec.exe (Get-CandidateInstallArguments $MsiPath $Unscoped.IsPresent) $msiSeconds
             } { Save-ActivationFailure $tools }
             $installed = $true
             Assert-NoUpgradeExclusion
@@ -2827,7 +2300,7 @@ if ($Mode -eq 'User') {
             # The state Restart Manager is about to see, for comparison with a removal failure.
             try { Save-RuntimeSnapshot 'pre-uninstall-snapshot.json' $ExpectedSid 'before-uninstall' (Split-Path -Parent $tools) }
             catch { Write-Warning ('Pre-uninstall diagnostics failed: ' + (Protect-DiagnosticText $_.Exception.Message)) }
-            Invoke-Bounded msiexec.exe @('/x', "`"$MsiPath`"", '/qn', '/norestart', '/l*v', 'user-uninstall.log')
+            Invoke-Bounded msiexec.exe @('/x', "`"$MsiPath`"", '/qn', '/norestart', '/l*v', 'user-uninstall.log') $msiSeconds
             $installed = $false
             $installAttempted = $false
             # These assertions precede outer fixture cleanup and its process termination.
@@ -2857,12 +2330,12 @@ if ($Mode -eq 'User') {
         }
         if (-not $closureFailure -and ($installed -or $installAttempted)) {
             # A post-InstallFinalize activation error can leave committed files.
-            try { Invoke-Bounded msiexec.exe @('/x', "`"$MsiPath`"", '/qn', '/norestart', '/l*v', 'user-cleanup-uninstall.log') } catch { Write-Warning $_ }
+            try { Invoke-Bounded msiexec.exe @('/x', "`"$MsiPath`"", '/qn', '/norestart', '/l*v', 'user-cleanup-uninstall.log') $msiSeconds } catch { Write-Warning $_ }
         }
         if (-not $closureFailure -and $predecessorAttempted) {
             $oldCode = Get-PackageProperty $PredecessorMsiPath ProductCode
             if (@(Get-InstalledProducts | Where-Object { $_.ProductCode -eq $oldCode }).Count) {
-                try { Invoke-Bounded msiexec.exe @('/x',"`"$PredecessorMsiPath`"",'/qn','/norestart','/l*v','predecessor-cleanup.log') } catch { Write-Warning $_ }
+                try { Invoke-Bounded msiexec.exe @('/x',"`"$PredecessorMsiPath`"",'/qn','/norestart','/l*v','predecessor-cleanup.log') $msiSeconds } catch { Write-Warning $_ }
             }
         }
         # openabstractions appends each failed installer-invoked command here; MSI discards its stderr.
@@ -2936,7 +2409,7 @@ exit $LASTEXITCODE
         }
         $arguments += @('-SdkSmokes',"`"$directory\sdk-smokes`"",'-NodePath',"`"$NodePath`"")
     }
-    $child = Invoke-AccountProcess -Account $account -FileName 'powershell.exe' -Arguments $arguments -WorkingDirectory $directory -Seconds (Get-UserFixtureSeconds ([bool]$PredecessorMsiPath) $false $SoakSeconds)
+    $child = Invoke-AccountProcess -Account $account -FileName 'powershell.exe' -Arguments $arguments -WorkingDirectory $directory -Seconds ((Get-UserFixtureSeconds ([bool]$PredecessorMsiPath) $false $SoakSeconds) + $msiExtraSeconds)
     $child.Output | Set-Content -Encoding UTF8 (Join-Path $directory 'fixture.log')
     $child.Diagnostics | Set-Content -Encoding UTF8 (Join-Path $directory 'fixture.err')
     if ($child.ExitCode -ne 0) { throw ("Per-user fixture exited $($child.ExitCode): " + (Protect-DiagnosticText $child.Diagnostics)) }

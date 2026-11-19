@@ -1,18 +1,25 @@
 """Run with python3 installer/posix/test_lifecycle.py; isolated shell/manager fixtures."""
+import contextlib
+import hashlib
+import io
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
+import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
-# Bounds one fixture script run. A cold WSL instance ran a warm 0.2 s uninstall
+# Bounds one fixture script or tool run (sh, gpg). A cold WSL instance ran a warm 0.2 s uninstall
 # past 5 s. The manager watchdog sleeps 20 s, so a leaked watchdog holding the
 # captured pipes still fails this bound.
 SCRIPT_TIMEOUT = 15
 
+PANEL_ICON_SIZES = (48, 128, 256, 512)
 FORMER_DEFAULT_HOSTS = {'comfyui': b'{\n  "version": 2,\n  "declaration": {\n    "name": "comfyui",\n    "program": "",\n    "arguments": [],\n    "endpoint": "",\n    "transport": "http@1",\n    "contracts": [],\n    "resources": [\n      "profile:image"\n    ],\n    "activation": "attach",\n    "role": "host",\n    "host": {\n      "base": "http://127.0.0.1:8188",\n      "kind": "comfyui",\n      "hosted": false\n    }\n  },\n  "declared_by": "installation",\n  "declared_unix_ms": 0\n}\n', 'lemonade': b'{\n  "version": 2,\n  "declaration": {\n    "name": "lemonade",\n    "program": "",\n    "arguments": [],\n    "endpoint": "",\n    "transport": "http@1",\n    "contracts": [],\n    "activation": "attach",\n    "role": "host",\n    "host": {\n      "base": "http://127.0.0.1:13305",\n      "kind": "lemonade",\n      "hosted": false\n    }\n  },\n  "declared_by": "installation",\n  "declared_unix_ms": 0\n}\n', 'lmstudio': b'{\n  "version": 2,\n  "declaration": {\n    "name": "lmstudio",\n    "program": "",\n    "arguments": [],\n    "endpoint": "",\n    "transport": "http@1",\n    "contracts": [],\n    "activation": "attach",\n    "role": "host",\n    "host": {\n      "base": "http://127.0.0.1:1234",\n      "kind": "lmstudio",\n      "hosted": false\n    }\n  },\n  "declared_by": "installation",\n  "declared_unix_ms": 0\n}\n', 'ollama': b'{\n  "version": 2,\n  "declaration": {\n    "name": "ollama",\n    "program": "",\n    "arguments": [],\n    "endpoint": "",\n    "transport": "http@1",\n    "contracts": [],\n    "activation": "attach",\n    "role": "host",\n    "host": {\n      "base": "http://127.0.0.1:11434",\n      "kind": "ollama",\n      "hosted": false\n    }\n  },\n  "declared_by": "installation",\n  "declared_unix_ms": 0\n}\n'}
 
 # The fixtures run the shipped POSIX scripts under sh with POSIX tools and a
@@ -36,7 +43,8 @@ class Lifecycle(unittest.TestCase):
         (self.root/"fixture-tmp").mkdir()
         self.env = dict(os.environ, HOME=str(self.home), PATH=str(self.bin)+":"+os.environ["PATH"], LOG=str(self.root/"calls"),
                         TMPDIR=str(self.root/"fixture-tmp"), USER="fixture-user")
-        self.command("id", 'echo 1000')
+        self.command("id", 'echo "${FIXTURE_UID:-1000}"')
+        self.command("uname", 'echo "${KERNEL:-6.8.0-generic}"')
         self.command("stat", 'case "$2" in %Lp) echo 755;; %l) echo 1;; *) echo 1000;; esac')
         # Manager commands are mocked on both native hosts; Python bounds tests.
         # macOS has no bundled GNU timeout. Real Linux timeout is exercised by
@@ -45,11 +53,15 @@ class Lifecycle(unittest.TestCase):
         self.command("systemctl", r'''echo "$*" >> "$LOG"
 case "$*" in
 *show-environment*) [ "${FAIL:-}" != manager ];;
-*--property=LoadState*) echo loaded;;
+*--property=LoadState*)
+    if [ "${EXACT_LINUX_UNITS:-}" = yes ] && [ ! -f "$HOME/.config/systemd/user/$3" ]; then echo not-found
+    else echo loaded; fi;;
+*--property=FragmentPath*) printf '%s\n' "$HOME/.config/systemd/user/$3";;
 *--property=ActiveState*) echo "${ACTIVE:-inactive}";;
 *--property=MainPID*) echo 0;;
 *--property=Result*) echo "${RESULT:-success}";;
 *stop*) [ "${FAIL:-}" != stop ];;
+*daemon-reload*) [ "${FAIL:-}" != reload ];;
 *is-active*) [ "${FAIL:-}" != active ];;
 *) exit 0;;
 esac''')
@@ -126,27 +138,269 @@ exit 1''')
             (self.share/"lifecycle.sh").write_text(self.mac_helper)
         return subprocess.run(["sh", str(self.share/"uninstall.sh")], env=dict(self.env, **env), text=True, capture_output=True, timeout=SCRIPT_TIMEOUT)
 
-    def linux_package(self, name, retired=True):
+    def linux_package(self, name, retired=True, current=False, icon=b"icon"):
         package = self.root / name
         payload = package / "payload"
-        for rel, text in [(".local/bin/jobd", name),
-                          (".local/bin/openabstractions", "#!/bin/sh\nexit 0\n")]:
+        share = ".local/share/openabstractions" if current else ".local/share/abstraction"
+        programs = [(".local/bin/openabstractions", "#!/bin/sh\nexit 0\n")]
+        if current:
+            programs.append((".local/bin/Abstraction Panel", "#!/bin/sh\nexit 0\n"))
+        else:
+            programs.append((".local/bin/jobd", name))
+        for rel, text in programs:
             target = payload / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text)
             target.chmod(0o755)
-        if retired:
+        if retired and not current:
             (payload / ".local/bin/jobctl").write_text("original retired payload")
         for filename in ("lifecycle.sh", "uninstall.sh"):
-            target = payload / ".local/share/abstraction" / filename
+            target = payload / share / filename
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(HERE / "linux" / filename, target)
+        if current:
+            (payload / share / "FEATURES").write_text("default service on\n")
+            for rel in (".local/share/applications/com.openabstractions.Panel.desktop",
+                        ".config/systemd/user/abstraction-runtime.service"):
+                target = payload / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(HERE / "linux" / target.name, target)
+            for size in PANEL_ICON_SIZES:
+                target = payload / f".local/share/icons/hicolor/{size}x{size}/apps/com.openabstractions.Panel.png"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(icon + b" %d" % size)
         shutil.copyfile(HERE / "linux/install.sh", package / "install.sh")
         return package
 
     def install_linux(self, package):
         return subprocess.run(["sh", str(package / "install.sh")], env=self.env,
-                              text=True, capture_output=True, timeout=8)
+                              text=True, capture_output=True, timeout=SCRIPT_TIMEOUT)
+
+    def use_current_linux_home(self):
+        if sys.platform != "linux":
+            self.skipTest("the current package uses a Linux directory lock")
+        self.home = self.root / "clean & 'quoted' home"
+        self.home.mkdir()
+        self.share = self.home / ".local/share/abstraction"
+        self.env.update(HOME=str(self.home), EXACT_LINUX_UNITS="yes")
+        self.env.pop("XDG_DATA_HOME", None)
+        return self.home / ".local/share/openabstractions"
+
+    def uninstall_current_linux(self, share):
+        return subprocess.run(["sh", str(share / "uninstall.sh")], env=self.env,
+                              text=True, capture_output=True, timeout=SCRIPT_TIMEOUT)
+
+    def test_current_linux_install_and_remove_own_only_package_files(self):
+        share = self.use_current_linux_home()
+        sentinel = share / "runtime-v1/accepted-work"
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_text("user's accepted work")
+        result = self.install_linux(self.linux_package("current", current=True))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        desktop = self.home / ".local/share/applications/com.openabstractions.Panel.desktop"
+        panel = self.home / ".local/bin/Abstraction Panel"
+        read_manifest = share / "MANIFEST"
+        for path in (desktop, panel, share / "uninstall.sh"):
+            self.assertTrue(path.is_file(), path)
+            self.assertIn(str(path), read_manifest.read_text().splitlines())
+        self.assertFalse(self.share.exists())
+        result = self.install_linux(self.linux_package("current-again", current=True))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        desktop.write_text("person's changed desktop entry")
+        result = self.uninstall_current_linux(share)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(desktop.read_text(), "person's changed desktop entry")
+        self.assertFalse(panel.exists())
+        self.assertFalse(read_manifest.exists())
+        self.assertFalse((share / "uninstall.sh").exists())
+        self.assertFalse((self.home / ".config/systemd/user/abstraction-runtime.service").exists())
+        self.assertEqual(sentinel.read_text(), "user's accepted work")
+
+    def test_current_linux_panel_icons_follow_the_desktop_entry_through_upgrade_and_removal(self):
+        share = self.use_current_linux_home()
+        for label, data_home in (("default", None), ("xdg", self.home / "my data")):
+            with self.subTest(data_home=label):
+                if data_home is None:
+                    base = self.home / ".local/share"
+                else:
+                    data_home.mkdir()
+                    self.env["XDG_DATA_HOME"] = str(data_home)
+                    base = data_home
+                icons = {size: base / f"icons/hicolor/{size}x{size}/apps/com.openabstractions.Panel.png"
+                         for size in PANEL_ICON_SIZES}
+                desktop = base / "applications/com.openabstractions.Panel.desktop"
+                result = self.install_linux(self.linux_package(f"{label}-first", current=True, icon=b"first"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                ledger = (share / "MANIFEST").read_text().splitlines()
+                self.assertIn("Icon=com.openabstractions.Panel", desktop.read_text().splitlines())
+                for size, path in icons.items():
+                    self.assertEqual(path.read_bytes(), b"first %d" % size)
+                    self.assertIn(str(path), ledger)
+                result = self.install_linux(self.linux_package(f"{label}-next", current=True, icon=b"next"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for size, path in icons.items():
+                    self.assertEqual(path.read_bytes(), b"next %d" % size)
+                result = self.uninstall_current_linux(share)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for path in (desktop, *icons.values()):
+                    self.assertFalse(path.exists(), path)
+                if data_home is None:
+                    self.assertFalse((self.home / ".local/share/icons").exists())
+                else:
+                    self.assertEqual(sorted(p.name for p in data_home.iterdir()), ["applications", "icons"])
+                    self.assertEqual(list((data_home / "icons").iterdir()), [])
+
+    def test_current_linux_upgrade_retires_exact_legacy_share_and_keeps_user_files(self):
+        share = self.use_current_linux_home()
+        old = self.linux_package("predecessor")
+        legacy_payload = old / "payload/.local/share/abstraction"
+        (legacy_payload / "dev").mkdir()
+        (legacy_payload / "dev/USING.txt").write_text("predecessor documentation")
+        result = self.install_linux(old)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        edited = self.share / "dev/USING.txt"
+        edited.write_text("personal notes")
+        unrelated = self.share / "unrelated"
+        unrelated.write_text("my file")
+        result = self.install_linux(self.linux_package("current", current=True))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for path in (self.share / "lifecycle.sh", self.share / "uninstall.sh", self.share / "MANIFEST",
+                     self.home / ".local/bin/jobd", self.home / ".local/bin/jobctl"):
+            self.assertFalse(path.exists(), path)
+        self.assertIn(str(edited), (share / "MANIFEST").read_text())
+        result = self.uninstall_current_linux(share)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(edited.read_text(), "personal notes")
+        self.assertEqual(unrelated.read_text(), "my file")
+        self.assertFalse(share.exists())
+
+    def test_current_linux_install_refuses_an_unowned_desktop_entry(self):
+        share = self.use_current_linux_home()
+        desktop = self.home / ".local/share/applications/com.openabstractions.Panel.desktop"
+        desktop.parent.mkdir(parents=True)
+        desktop.write_text("unrelated launcher")
+        result = self.install_linux(self.linux_package("current", current=True))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no package receipt", result.stderr)
+        self.assertEqual(desktop.read_text(), "unrelated launcher")
+        self.assertFalse(share.exists())
+        self.assertFalse((self.root / "calls").exists())
+
+    def test_current_linux_uninstall_refuses_a_state_path_in_the_ledger(self):
+        share = self.use_current_linux_home()
+        result = self.install_linux(self.linux_package("current", current=True))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sentinel = share / "runtime-v1/accepted-work"
+        sentinel.parent.mkdir()
+        sentinel.write_text("user's accepted work")
+        with (share / "MANIFEST").open("a") as manifest:
+            manifest.write(str(sentinel) + "\n")
+        result = self.uninstall_current_linux(share)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unsafe installation path", result.stderr)
+        self.assertEqual(sentinel.read_text(), "user's accepted work")
+        self.assertTrue((self.home / ".local/bin/openabstractions").is_file())
+
+    def test_current_linux_failed_replacement_restores_the_legacy_installation(self):
+        share = self.use_current_linux_home()
+        result = self.install_linux(self.linux_package("predecessor"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        old = {path: path.read_bytes() for path in (self.share / "MANIFEST", self.share / "lifecycle.sh",
+               self.share / "uninstall.sh", self.home / ".local/bin/jobd", self.home / ".local/bin/openabstractions")}
+        self.command("mv", '''case "${3:-}" in */new/.local/share/applications/*) exit 1;; esac
+exec /bin/mv "$@"''')
+        result = self.install_linux(self.linux_package("current", current=True))
+        self.assertNotEqual(result.returncode, 0)
+        for path, contents in old.items():
+            self.assertEqual(path.read_bytes(), contents, path)
+        self.assertFalse((share / "MANIFEST").exists())
+        self.assertFalse((self.home / ".local/bin/Abstraction Panel").exists())
+
+    def test_current_linux_install_and_uninstall_share_one_kernel_claim(self):
+        import fcntl
+
+        share = self.use_current_linux_home()
+        package = self.linux_package("current", current=True)
+        result = self.install_linux(package)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        old = (share / "MANIFEST").read_bytes()
+        log = (self.root / "calls").read_bytes()
+        fd = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for operation in (lambda: self.install_linux(package), lambda: self.uninstall_current_linux(share)):
+                result = operation()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("cannot claim the user package directory", result.stderr)
+                self.assertEqual((share / "MANIFEST").read_bytes(), old)
+                self.assertEqual((self.root / "calls").read_bytes(), log)
+        finally:
+            os.close(fd)
+        result = self.uninstall_current_linux(share)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_current_linux_uninstall_refuses_root_before_sourcing_the_helper(self):
+        share = self.use_current_linux_home()
+        result = self.install_linux(self.linux_package("current", current=True))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with (share / "lifecycle.sh").open("a") as helper:
+            helper.write('printf sourced > "$HOME/fixture-sourced"\n')
+        log = (self.root / "calls").read_bytes()
+        self.env["FIXTURE_UID"] = "0"
+        result = self.uninstall_current_linux(share)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("as the installing user", result.stderr)
+        self.assertFalse((self.home / "fixture-sourced").exists())
+        self.assertTrue((share / "MANIFEST").exists())
+        self.assertEqual((self.root / "calls").read_bytes(), log)
+
+    def test_current_linux_retry_keeps_installed_desktop_location_after_reload_failure(self):
+        share = self.use_current_linux_home()
+        old = self.linux_package("predecessor")
+        result = self.install_linux(old)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        first_data = self.home / "first & data"
+        next_data = self.home / "next data"
+        desktop_rel = "applications/com.openabstractions.Panel.desktop"
+        desktop = first_data / desktop_rel
+        desktop.parent.mkdir(parents=True)
+        self.env.update(XDG_DATA_HOME=str(first_data), FAIL="reload")
+        package = self.linux_package("current", current=True)
+        result = self.install_linux(package)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(desktop.exists())
+        self.assertIn(f"desktop {desktop}", (share / "MANIFEST").read_text().splitlines())
+        self.assertFalse((self.share / "MANIFEST").exists())
+        self.env.update(XDG_DATA_HOME=str(next_data), FAIL="")
+        result = self.install_linux(package)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(desktop.exists())
+        foreign = next_data / desktop_rel
+        foreign.parent.mkdir(parents=True)
+        foreign.write_text("unrelated new data home entry")
+        result = self.uninstall_current_linux(share)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(desktop.exists())
+        self.assertEqual(list(desktop.parent.iterdir()), [])
+        self.assertEqual(sorted(first_data.iterdir()), [desktop.parent, first_data / "icons"])
+        self.assertEqual(list((first_data / "icons").iterdir()), [])
+        self.assertEqual(foreign.read_text(), "unrelated new data home entry")
+
+    def test_current_linux_refuses_an_external_or_linked_data_home_before_install(self):
+        share = self.use_current_linux_home()
+        external = self.root / "external XDG_DATA_HOME"
+        external.mkdir()
+        linked = self.home / "linked XDG_DATA_HOME"
+        linked.symlink_to(external, target_is_directory=True)
+        package = self.linux_package("current", current=True)
+        for data_home in (external, linked):
+            self.env["XDG_DATA_HOME"] = str(data_home)
+            result = self.install_linux(package)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("canonical directory inside the user home", result.stderr)
+            self.assertFalse(share.exists())
+            self.assertFalse((self.root / "calls").exists())
+            self.assertEqual(list(external.iterdir()), [])
 
     def test_linux_upgrade_retired_payload_is_removed_but_user_change_survives(self):
         for modified in (False, True):
@@ -507,7 +761,7 @@ exit 1''')
         executable.write_text('#!/bin/sh\necho "cli $*" >> "$LOG"\n')
         executable.chmod(0o755)
         shutil.copyfile(HERE/"linux/install.sh", package/"install.sh")
-        result = subprocess.run(["sh", str(package/"install.sh")], env=self.env, text=True, capture_output=True, timeout=10)
+        result = subprocess.run(["sh", str(package/"install.sh")], env=self.env, text=True, capture_output=True, timeout=SCRIPT_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = (self.root/"calls").read_text()
         start = "--user start abstraction-runtime.service"
@@ -520,6 +774,19 @@ exit 1''')
         self.assertLess(calls.index("stop abstraction-runtime.service"), calls.index("cli storage check"))
         self.assertLess(calls.index("cli storage check"), calls.index(start))
         self.assertTrue(self.data.exists())
+
+    def test_linux_install_names_a_kernel_below_6_5_and_admits_6_5_and_6_8(self):
+        package = self.linux_package("kernel-package", retired=False)
+        old = subprocess.run(["sh", str(package / "install.sh")], env=dict(self.env, KERNEL="6.4.0-1-amd64"),
+                             text=True, capture_output=True, timeout=SCRIPT_TIMEOUT)
+        self.assertEqual(old.returncode, 1)
+        self.assertIn("this computer runs Linux kernel 6.4.0-1-amd64, and OpenAbstractions needs Linux kernel 6.5 or newer.", old.stderr)
+        self.assertFalse((self.root / "calls").exists())
+        for kernel in ("6.5.0", "6.8.0-generic"):
+            result = subprocess.run(["sh", str(package / "install.sh")], env=dict(self.env, KERNEL=kernel),
+                                    text=True, capture_output=True, timeout=SCRIPT_TIMEOUT)
+            self.assertNotIn("kernel", result.stderr, kernel)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_linux_upgrade_preflight_failure_preserves_payload_and_manifest(self):
         package = self.root / "rejected-package"
@@ -758,33 +1025,30 @@ exec /bin/mv "$@"''')
         self.assertNotIn(str(retired_plist), manifest)
         self.assertIn(str(self.home/"Library/LaunchAgents/com.openabstractions.runtime.plist"), manifest)
 
-    def test_macos_upgrade_removes_the_native_providers_the_predecessor_listed(self):
-        # Native providers are not available on macOS in 0.4.0 (their caller
-        # check needs an XPC endpoint): a 0.3.0 install's inventoryd, its
-        # declaration and modelhostd go, so no declaration names a provider
-        # that stops at startup.
+    def test_macos_upgrade_keeps_the_native_providers_the_predecessor_listed(self):
+        # On macOS a runtime on Mach services starts inventoryd and modelhostd
+        # over an XPC endpoint handoff (macOS ruling A4): an upgrade keeps the
+        # copies, and an edited declaration, that a MANIFEST lists.
         self.command("stat", 'case "$2" in %Lp) echo 755;; %l) echo 1;; *) echo 1000;; esac')
         self.command("chown", "exit 0")
         self.template()
         bin_dir = self.home/".local/bin"
         (bin_dir/"declarations").mkdir(parents=True, exist_ok=True)
-        retired = [bin_dir/"inventoryd", bin_dir/"declarations/local-stores.json", bin_dir/"modelhostd"]
-        for path in retired:
+        providers = [bin_dir/"inventoryd", bin_dir/"declarations/local-stores.json", bin_dir/"modelhostd"]
+        for path in providers:
             path.write_text("previous " + path.name)
         kept = bin_dir/"declarations/ollama.json"
         kept.write_text("shipped declaration")
-        (self.share/"MANIFEST").write_text("".join(str(p) + "\n" for p in retired + [kept]))
+        (self.share/"MANIFEST").write_text("".join(str(p) + "\n" for p in providers + [kept]))
         (self.share/"FILES").write_text(".local/bin/openabstractions\n.local/bin/declarations/ollama.json\n")
         self.mac_runtime()
         result = subprocess.run(["sh", str(HERE/"macos/postinstall")], env=dict(self.env, ACTIVE="active"), text=True, capture_output=True, timeout=SCRIPT_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stderr)
-        for path in retired:
-            self.assertFalse(path.exists(), path)
-            self.assertIn("removed retired " + str(path), result.stdout)
+        for path in providers:
+            self.assertEqual(path.read_text(), "previous " + path.name)
+            self.assertNotIn("removed retired " + str(path), result.stdout)
         self.assertEqual(kept.read_text(), "shipped declaration")
-        manifest = (self.share/"MANIFEST").read_text().splitlines()
-        self.assertFalse(any(str(p) in manifest for p in retired))
-        self.assertIn(str(kept), manifest)
+        self.assertIn(str(kept), (self.share/"MANIFEST").read_text().splitlines())
 
     def test_macos_upgrade_retires_only_owned_unchanged_default_hosts(self):
         self.command("stat", 'case "$2" in %Lp) echo 755;; %l) echo 1;; *) echo 1000;; esac')
@@ -913,10 +1177,159 @@ exec /bin/mv "$@"''')
         helper = self.mac_helper.replace("ticks=200", "ticks=1").replace("ticks=20", "ticks=1")
         self.assertEqual(helper.count("ticks=1\n"), 2)
         (self.share/"lifecycle.sh").write_text(helper)
-        result = subprocess.run(["sh", "-c", '. "$HOME/.local/share/abstraction/lifecycle.sh"; manager list'], env=self.env, text=True, capture_output=True, timeout=3)
+        result = subprocess.run(["sh", "-c", '. "$HOME/.local/share/abstraction/lifecycle.sh"; manager list'], env=self.env, text=True, capture_output=True, timeout=SCRIPT_TIMEOUT)
         self.assertEqual(result.returncode, 124, result.stderr)
         self.assertIn("timed out", result.stderr)
         self.assertTrue(self.payload.exists())
+
+
+class VerifiedLinuxInstallTests(unittest.TestCase):
+    def setUp(self):
+        if __package__:
+            from .linux import verified_install
+            from . import test_openpgp
+        else:
+            from linux import verified_install
+            import test_openpgp
+        self.bootstrap = verified_install
+        self.openpgp = test_openpgp
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.download = Path(tmp.name)
+        self.archive = self.download / self.bootstrap.ARCHIVE
+        self.top = self.bootstrap.ARCHIVE.removesuffix('.tar.gz')
+        self.features = 'payload/.local/share/openabstractions/FEATURES'
+        self.signer = test_openpgp.TestKey()
+        keyring = self.download / 'qa-only.gpg'
+        keyring.write_bytes(self.signer.keyring)
+        self.key = self.bootstrap.ApprovedKey(self.signer.fingerprint, keyring, hashlib.sha256(self.signer.keyring).hexdigest())
+        self.write_archive()
+        self.enterContext(mock.patch.object(self.bootstrap, '_temp_parent', return_value=self.download))
+
+    def write_archive(self, extra=None, signer=None):
+        with tarfile.open(self.archive, 'w:gz') as archive:
+            directory = tarfile.TarInfo(f'{self.top}/payload/.local')
+            directory.type = tarfile.DIRTYPE
+            archive.addfile(directory)
+            for name, body in (('install.sh', b'#!/bin/sh\nexit 0\n'), (self.features, b'features\n')):
+                member = tarfile.TarInfo(f'{self.top}/{name}')
+                member.size = len(body)
+                archive.addfile(member, io.BytesIO(body))
+            if extra is not None:
+                archive.addfile(extra)
+        checksums = {self.archive.name: hashlib.sha256(self.archive.read_bytes()).hexdigest(),
+                     'OpenAbstractions-Setup-0.9.0.exe': 'a' * 64}  # sample version
+        sums = self.bootstrap.canonical_checksums(checksums)
+        (self.download / self.bootstrap.SUMS).write_bytes(sums)
+        (self.download / self.bootstrap.SIGNATURE).write_bytes((signer or self.signer).detached(sums))
+
+    def run_installer(self, args, **kwargs):
+        self.assertEqual(args[0], '/bin/sh')
+        installer = Path(args[1])
+        self.assertEqual(installer.read_bytes(), b'#!/bin/sh\nexit 0\n')
+        self.assertEqual((installer.parent / self.features).read_bytes(), b'features\n')
+        self.assertEqual(args[2:], ['--with', 'mcpgateway'])
+        return subprocess.CompletedProcess(args, 7)
+
+    def install(self):
+        return self.bootstrap._install_archive(self.archive, ['--with', 'mcpgateway'], self.key)
+
+    def test_bootstrap_without_approved_release_key_stops_before_read_or_execution(self):
+        diagnostics = io.StringIO()
+        with mock.patch.object(self.bootstrap.sys, 'platform', 'linux'), \
+                mock.patch.object(self.bootstrap.os, 'geteuid', return_value=1000, create=True), \
+                mock.patch.object(self.bootstrap, 'APPROVED_KEY', None), \
+                mock.patch.object(self.bootstrap, '_copy_input') as read, \
+                mock.patch.object(self.bootstrap.subprocess, 'run') as run, contextlib.redirect_stderr(diagnostics):
+            self.assertEqual(self.bootstrap.main([str(self.archive)]), 1)
+        self.assertIn('no approved OpenAbstractions Linux release key', diagnostics.getvalue())
+        read.assert_not_called()
+        run.assert_not_called()
+
+    def test_valid_signed_archive_invokes_feature_installer_from_private_snapshot(self):
+        with mock.patch.object(self.bootstrap.subprocess, 'run', side_effect=self.run_installer) as run:
+            self.assertEqual(self.install(), 7)
+        run.assert_called_once()
+        self.assertFalse(Path(run.call_args.args[0][1]).exists())
+
+    def test_mutated_archive_never_extracts_or_runs_any_installer(self):
+        with self.archive.open('ab') as stream:
+            stream.write(b'changed archive')
+        with mock.patch.object(self.bootstrap.subprocess, 'run') as run, \
+                mock.patch.object(self.bootstrap, '_extract_installer') as extract:
+            with self.assertRaisesRegex(ValueError, 'archive differs from SHA256SUMS'):
+                self.install()
+        run.assert_not_called()
+        extract.assert_not_called()
+
+    def test_unverified_signature_refuses_even_with_expected_checksum(self):
+        signature = self.download / self.bootstrap.SIGNATURE
+        cases = {'another key': lambda: self.write_archive(signer=self.openpgp.TestKey()),
+                 'changed checksums': lambda: (self.download / self.bootstrap.SUMS).write_bytes(
+                     (self.download / self.bootstrap.SUMS).read_bytes().replace(b'a' * 64, b'b' * 64)),
+                 'missing signature': signature.unlink}
+        for name, change in cases.items():
+            self.write_archive()
+            change()
+            with self.subTest(name), mock.patch.object(self.bootstrap.subprocess, 'run') as run, \
+                    mock.patch.object(self.bootstrap, '_extract_installer') as extract:
+                with self.assertRaises((ValueError, OSError)):
+                    self.install()
+                run.assert_not_called()
+                extract.assert_not_called()
+
+    def test_matching_archive_checksum_does_not_admit_links_or_traversal(self):
+        link = tarfile.TarInfo(f'{self.top}/payload/.local/link')
+        link.type = tarfile.SYMTYPE
+        link.linkname = '/outside'
+        traversal = tarfile.TarInfo(f'{self.top}/payload/../../outside')
+        for extra in (link, traversal):
+            with self.subTest(member=extra.name):
+                self.write_archive(extra)
+                with mock.patch.object(self.bootstrap.subprocess, 'run') as run:
+                    with self.assertRaisesRegex(ValueError, 'invalid member'):
+                        self.install()
+                run.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == 'linux' and Path('/usr/bin/gpg').is_file(), 'system gpg on Linux')
+    def test_in_house_verifier_accepts_real_gpg_signature_and_refuses_another_key(self):
+        signers = {}
+        for name in ('approved', 'other'):
+            home = self.download / f'gnupg-{name}'
+            home.mkdir(mode=0o700)
+            env = dict(os.environ, GNUPGHOME=str(home))
+            self.addCleanup(subprocess.run, ['gpgconf', '--kill', 'all'], env=env, capture_output=True, timeout=SCRIPT_TIMEOUT)
+            gpg = ['gpg', '--batch', '--pinentry-mode', 'loopback', '--passphrase', '']
+            subprocess.run([*gpg, '--quick-gen-key', f'OA throwaway {name} <{name}@test.invalid>', 'ed25519', 'sign', '1d'],
+                           env=env, check=True, capture_output=True, timeout=SCRIPT_TIMEOUT)
+            listing = subprocess.run(['gpg', '--batch', '--with-colons', '--list-keys'], env=env, check=True,
+                                     capture_output=True, text=True, timeout=SCRIPT_TIMEOUT).stdout
+            primary = next(line.split(':')[9] for line in listing.splitlines() if line.startswith('fpr:'))
+            keyring = self.download / f'{name}.gpg'
+            keyring.write_bytes(subprocess.run(['gpg', '--batch', '--export', primary], env=env, check=True,
+                                               capture_output=True, timeout=SCRIPT_TIMEOUT).stdout)
+            signature = self.download / f'{name}.asc'
+            subprocess.run([*gpg, '--local-user', primary + '!', '--detach-sign', '--output', str(signature),
+                            str(self.download / self.bootstrap.SUMS)], env=env, check=True, capture_output=True, timeout=SCRIPT_TIMEOUT)
+            signers[name] = (primary, keyring, signature)
+        primary, keyring, _ = signers['approved']
+        approved = self.bootstrap.ApprovedKey(primary, keyring, hashlib.sha256(keyring.read_bytes()).hexdigest())
+        detached = self.download / self.bootstrap.SIGNATURE
+        def install(signer):
+            shutil.copyfile(signers[signer][2], detached)
+            return self.bootstrap._install_archive(self.archive, [], approved)
+        self.assertEqual(install('approved'), 0)
+        with self.assertRaisesRegex(ValueError, 'does not verify'):
+            install('other')
+
+    @unittest.skipUnless(sys.platform == 'linux', 'the public archive entry runs on Linux')
+    def test_shell_entry_routes_to_bootstrap(self):
+        result = subprocess.run(
+            ['sh', str(HERE / 'linux' / 'install.sh'), '--archive', '--help'],
+            capture_output=True, text=True, timeout=SCRIPT_TIMEOUT)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Install from a verified OpenAbstractions Linux archive', result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

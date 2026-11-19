@@ -14,6 +14,8 @@ from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 
 from validate import rows
+from catalog_components import check_preview_catalogue, refuse_catalog_members, refuse_preview_comfyui_pins
+from wix_paths import refuse_long_staged_paths
 import runtime_imports
 from modelhost_engine import (BUNDLE_NAME as MODELHOST_ENGINE_NAME,
                               RECEIPT_NAME as MODELHOST_RECEIPT_NAME,
@@ -27,13 +29,11 @@ GATE = {"tools/Abstraction Panel.exe": "Panel",
         "dev/include/abstraction/download/over_curl.hpp": "Cpp",
         "tools/inventoryd.exe": "LocalStores",
         "tools/modelhostd.exe": "ModelHost",
+        "tools/residencyd.exe": "Residency",
         "tools/engines/llama-b10825-oa-win-vulkan-x64.zip": "ModelHostEngine",
         "tools/engines/llama-b10825-oa-win-vulkan-x64.receipt.json": "ModelHostEngine",
         "tools/engines/llama.cpp-MIT.txt": "ModelHostEngine",
         "tools/engines/BoringSSL-LICENSE.txt": "ModelHostEngine",
-        "tools/lemonaded.exe": "LemonadeImage",
-        "tools/pytorchd.exe": "PyTorchImage",
-        "tools/declarations/lemonade-image.json": "LemonadeImage",
         "tools/openabstractions-mcp.exe": "McpGateway",
         "tools/abstraction_ipc.dll": "IpcLibrary",
         "tools/openabstractions-system.exe": "SystemHelper"}
@@ -41,12 +41,25 @@ MODELHOST_ENGINE_PAYLOAD = frozenset({"tools/engines/" + MODELHOST_ENGINE_NAME,
                                       "tools/engines/" + MODELHOST_RECEIPT_NAME,
                                       "tools/engines/llama.cpp-MIT.txt",
                                       "tools/engines/BoringSSL-LICENSE.txt"})
+PACKAGE_RUNTIME_PROGRAMS = frozenset(('openabstractions.exe', 'openabstractionsw.exe'))
+# These names were shipped by older cores or remain part of the bounded
+# runtime upgrade roster. They still need a File row in the exact older MSI.
+EARLIER_CORE_PROGRAMS = frozenset(('jobd.exe', 'jobdw.exe', 'lemonaded.exe',
+                                   'pytorchd.exe', 'thenoise-provider.exe'))
+UPGRADE_PREDECESSORS = Path('serve/upgrade_predecessors.json')
+# The first preview's own accepted predecessor. The package digest keeps a
+# repack with the same numeric MSI version from entering the older roster.
+UPGRADE_PREVIEW_MSI = 'ec1820abd82089c13824e6a5090cdecc55746e2be5ca91540d9efcd2de294ab2'
+UPGRADE_PREVIEW_SUFFIX = '20261130.2'
+PREDECESSOR_MSI_LIMIT = 512 << 20
+PREDECESSOR_TEMP_LIMIT = 1 << 30
+PREDECESSOR_XML_LIMIT = 16 << 20
+PREDECESSOR_DECOMPILE_SECONDS = 120
 VISUALCPP_NOTICE = HERE / "engines/VisualCpp-runtime-notice.txt"
 # The third-party Go modules every package compiles in, with their licences
 # (scripts/third_party_notices.py writes it).
 THIRD_PARTY_NOTICES = HERE.parent / "THIRD_PARTY_NOTICES.md"
 BORINGSSL_NOTICE_SHA256 ="827c8d8fc207c2392794eef9e00fe246f9f61fdcc132556c275be3dd8c3cd97f"
-PYTORCH_PAYLOAD = frozenset({"tools/pytorchd.exe"})
 
 
 def licence_notices(out):
@@ -156,6 +169,424 @@ def shipped_provider_images(tools_dir, provider_names):
     return images
 
 
+def core_program_names():
+    """The core payload's exact executable files directly in tools."""
+    return {path.removeprefix('tools/') for _, path, *_ in rows('payload.tsv')
+            if path.startswith('tools/') and path.count('/') == 1 and path.lower().endswith('.exe')}
+
+
+def encode_package_programs(images):
+    if (not PACKAGE_RUNTIME_PROGRAMS <= images.keys() <= core_program_names()
+            or len(images) > 15):
+        raise ValueError('core MSI program roster does not match the core payload')
+    if any(re.fullmatch('[0-9a-f]{64}', digest) is None for digest in images.values()):
+        raise ValueError('core MSI program SHA-256 is invalid')
+    value = '|'.join(f'{name}=sha256:{images[name]}' for name in sorted(images))
+    if len(value.encode('utf-8')) > 4096:
+        raise ValueError('core MSI program roster is too large')
+    return value
+
+
+def staged_package_programs(payload, dropped):
+    """Read the final package data after staging and any producer signing."""
+    names = sorted(core_program_names() - {p.removeprefix('tools/') for p in dropped if p.startswith('tools/')})
+    return encode_package_programs(shipped_provider_images(payload / 'tools', names))
+
+
+def core_program_file_rows(actual):
+    """Select only the direct tool executables of the exact core File table."""
+    consoles = [row for row in actual['files'] if row['id'] == 'openabstractions.exe'
+                and row['path'].endswith('/OpenAbstractions/tools/openabstractions.exe')]
+    if len(consoles) != 1:
+        raise ValueError('core MSI needs exactly one console program in its tools folder')
+    prefix = consoles[0]['path'].rsplit('/', 1)[0] + '/'
+    programs = {}
+    for row in actual['files']:
+        if not row['path'].startswith(prefix):
+            continue
+        name = row['path'][len(prefix):]
+        if '/' not in name and name.lower().endswith('.exe'):
+            if name in programs:
+                raise ValueError('core MSI repeats a tools program')
+            programs[name] = row
+    return programs
+
+
+def check_package_program_readback(actual, tree, expected=None, *, historical=False):
+    """Join the compiled property and Binary-table code to the extracted MSI's exact File records."""
+    wix = '{http://wixtoolset.org/schemas/v4/wxs}'
+    properties = tree.findall(f'{wix}Package/{wix}Property[@Id="OaPackagePrograms"]')
+    if historical and not properties:
+        return None
+    programs = core_program_file_rows(actual)
+    console = programs['openabstractions.exe']
+    canonical = encode_package_programs({name: row['sha256'] for name, row in programs.items()})
+    binaries = [row for row in actual['binaries'] if row['id'] == 'UpgradeSupervisorCode']
+    if (len(properties) != 1 or properties[0].get('Value') != canonical
+            or expected is not None and canonical != expected):
+        raise ValueError('core MSI OaPackagePrograms differs from the exact program bytes')
+    if (len(binaries) != 1 or binaries[0]['sha256'] != console['sha256']
+            or binaries[0]['bytes'] != console['bytes']):
+        raise ValueError('core MSI UpgradeSupervisorCode differs from its console program')
+    return canonical
+
+
+def read_upgrade_predecessors(body):
+    """Read the same canonical source table linked into the upgrade supervisor."""
+    if not 0 < len(body) <= 64 * 1024:
+        raise ValueError('core predecessor program table is missing or oversized')
+    keys = ('version', 'platform', 'msi_sha256', 'name', 'digest')
+    rows = json.loads(body)
+    if (not isinstance(rows, list) or not rows
+            or any(not isinstance(row, dict) or tuple(row) != keys
+                   or any(not isinstance(value, str) for value in row.values()) for row in rows)
+            or (json.dumps(rows, indent=2) + '\n').encode('ascii') != body):
+        raise ValueError('noncanonical core predecessor program table')
+    programs = {}
+    packages = {}
+    names = core_program_names() | EARLIER_CORE_PROGRAMS
+    for row in rows:
+        version, platform, msi, name, digest = (row[key] for key in keys)
+        if (re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:-preview\.[0-9]{8}\.[0-9]+)?', version) is None
+                or platform not in ('windows-x64', 'windows-arm64') or name not in names
+                or re.fullmatch('[0-9a-f]{64}', msi) is None
+                or re.fullmatch('sha256:[0-9a-f]{64}', digest) is None):
+            raise ValueError('invalid core predecessor program row')
+        package = (version, platform)
+        if packages.setdefault(package, msi) != msi:
+            raise ValueError('core predecessor names multiple MSI packages')
+        group, roster = programs.setdefault(msi, (package, {}))
+        if group != package or name in roster:
+            raise ValueError('core predecessor table repeats a program or assigns an MSI to different packages')
+        roster[name] = digest.removeprefix('sha256:')
+    return programs
+
+
+def required_upgrade_predecessors(source, version, arch, *, preview):
+    table = source / UPGRADE_PREDECESSORS
+    if table.is_symlink() or table.is_junction() or not table.is_file():
+        raise ValueError('the reviewed core predecessor program table is missing')
+    with table.open('rb') as stream:
+        body = stream.read((64 * 1024) + 1)
+    programs = read_upgrade_predecessors(body)
+    platform = 'windows-' + arch
+    groups = {group[0] for group in programs.values()}
+    if any(package_version == version for package_version, _ in groups):
+        raise ValueError('the current core package cannot appear in its predecessor table')
+    if preview or arch == 'x64':
+        group = programs.get(UPGRADE_PREVIEW_MSI)
+        if (group is None or group[0][1] != platform
+                or not group[0][0].endswith('-preview.' + UPGRADE_PREVIEW_SUFFIX)
+                or preview and group[0][0].split('-preview.', 1)[0] != version):
+            raise ValueError('the exact accepted preview predecessor is missing')
+    if not preview and not {('0.8.0', platform), ('0.8.1', platform)} <= groups:
+        raise ValueError('published core predecessors for this platform are missing')
+    return body, programs
+
+
+def stable_predecessor_routes(version):
+    """Core MSI digests the reviewed stable prior authority routes to this release."""
+    authority = json.loads((HERE / 'installer-prior-authorities.json').read_bytes())
+    return frozenset(row['stable']['core']['sha256'] for row in authority.get('stable_versions', {}).get(version, ()))
+
+
+def require_checked_predecessors(programs, checked, *, preview, arch=None, routes=frozenset()):
+    """Previews need their exact preview row. A release build checks every
+    row of its own architecture that has a route: a prior bundle the inputs
+    gave or a stable prior authority entry.
+
+    Every given prior bundle naming a table MSI was already checked. The
+    table ships whole either way; the runtime reads only its own platform's
+    rows, and a row grants nothing beyond the reviewed table text.
+    """
+    if preview:
+        required = {UPGRADE_PREVIEW_MSI} & programs.keys()
+    else:
+        if arch not in ('x64', 'arm64'):
+            raise ValueError('a release build checks predecessors for its own architecture')
+        platform = 'windows-' + arch
+        required = {msi for msi, (package, _) in programs.items()
+                    if package[1] == platform and msi in routes}
+    if not required <= checked:
+        raise ValueError('missing admitted MSI for core predecessor program table')
+    if not preview:
+        for msi, ((version, platform), _) in sorted(programs.items(), key=lambda item: item[1][0]):
+            if msi not in checked:
+                print(f"predecessor row not checked in this build: {version} {platform.removeprefix('windows-')}, no route")
+
+
+def check_upgrade_predecessor_programs(group, package_version, actual):
+    (version, _), roster = group
+    if version.split('-preview.', 1)[0] != package_version:
+        raise ValueError('core predecessor version differs from the admitted package')
+    names = core_program_names() | EARLIER_CORE_PROGRAMS
+    extracted = {name: row['sha256'] for name, row in core_program_file_rows(actual).items() if name in names}
+    if roster != extracted:
+        raise ValueError('core predecessor program table differs from the exact MSI File rows')
+
+
+def published_core_predecessor(source, package, pin):
+    """Use the retained official publication and publisher observations."""
+    version, platform = package
+    name = f'abstraction-{version}-arm64.msi'
+    if platform != 'windows-arm64' or '-preview.' in version or pin['name'] != name:
+        raise ValueError('standalone predecessor requires the exact published ARM64 asset name')
+    record = source / 'research' / ('release-' + version) / 'published.json'
+    if record.is_symlink() or record.is_junction() or record.resolve(strict=True) != record:
+        raise ValueError('the retained predecessor publication record is redirected')
+    with record.open('rb') as stream:
+        body = stream.read((8 << 20) + 1)
+    if len(body) > 8 << 20:
+        raise ValueError('the retained predecessor publication record is oversized')
+    document = json.loads(body)
+
+    def observation(role, url):
+        matches = [row['values'] for row in document['observations']
+                   if row.get('role') == role and row.get('evidence_url') == url]
+        if len(matches) != 1:
+            raise ValueError('missing exact predecessor publication observation')
+        return matches[0]
+
+    tag = 'v' + version
+    release = f'https://github.com/openabstractions/redist/releases/tag/{tag}'
+    public = observation('public', release)
+    url = f'https://github.com/openabstractions/redist/releases/download/{tag}/{name}'
+    assets = [row for row in public['/assets'] if row.get('id') == pin['id']]
+    if (document.get('schema') != 1 or public.get('/id') != pin['release_id'] or public.get('/tag_name') != tag
+            or public.get('/html_url') != release or public.get('/draft') is not False or not public.get('/published_at')
+            or len(assets) != 1 or assets[0].get('name') != name or assets[0].get('size') != pin['bytes']
+            or assets[0].get('digest') != 'sha256:' + pin['sha256'] or assets[0].get('browser_download_url') != url):
+        raise ValueError('standalone core predecessor differs from the exact published asset')
+    producers = [row for row in document['observations'] if row.get('role') == 'producer']
+    if (len(producers) != 1 or producers[0]['values'].get('/data/version') != version
+            or re.fullmatch(r'https://github.com/openabstractions/redist/actions/runs/[1-9][0-9]*',
+                            str(producers[0].get('evidence_url'))) is None):
+        raise ValueError('standalone predecessor needs its recorded release publisher')
+    produced = [row['artifact'] for row in producers[0]['values']['/data/release_assets'] if row.get('name') == name]
+    if len(produced) != 1 or any(produced[0].get(key) != pin[key] for key in ('sha256', 'bytes')):
+        raise ValueError('standalone predecessor differs from its original release producer')
+    setup = observation('setup', producers[0]['evidence_url'])
+    return setup['/signatures']['bundle']['certificate']
+
+
+def snapshot_published_msi(source, target, pin):
+    if not source.is_absolute() or source.resolve(strict=True) != source:
+        raise ValueError('the original core predecessor must name its physical source file')
+    for parent in source.parents:
+        if parent.is_symlink() or parent.is_junction() or not parent.is_dir():
+            raise ValueError('the original core predecessor path is redirected')
+    info = source.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, 'st_file_attributes', 0) & 0x400 or info.st_size != pin['bytes']):
+        raise ValueError('the original core predecessor has no matching physical artifact')
+
+    def occurrence(observed):
+        return (observed.st_dev, observed.st_ino, observed.st_size, observed.st_nlink, observed.st_mtime_ns)
+
+    digest = hashlib.sha256()
+    remaining = pin['bytes']
+    with source.open('rb') as original, target.open('xb') as copy:
+        if occurrence(os.fstat(original.fileno())) != occurrence(info):
+            raise ValueError('the original core predecessor changed before read')
+        while remaining:
+            block = original.read(min(remaining, 1 << 20))
+            if not block:
+                raise ValueError('the original core predecessor ended early')
+            digest.update(block)
+            copy.write(block)
+            remaining -= len(block)
+        if original.read(1) or occurrence(os.fstat(original.fileno())) != occurrence(info):
+            raise ValueError('the original core predecessor changed during read')
+    if occurrence(source.lstat()) != occurrence(info) or digest.hexdigest() != pin['sha256']:
+        raise ValueError('the original core predecessor differs from the published bytes')
+
+
+def embedded_predecessor_files(metadata, package, product):
+    version, platform = package
+    if (metadata['product_code'] != product or metadata['platform'] != platform
+            or metadata['version'] != version.split('-preview.', 1)[0]
+            or metadata['upgrade_code'] != '{CEEF6550-5E44-4E83-8E18-A855C9D941CA}'):
+        raise ValueError('core predecessor MSI product, package version, platform or UpgradeCode differs')
+    flags = metadata['source_flags']
+    if type(flags) is not int or flags < 0 or flags & 4:  # administrative image
+        raise ValueError('core predecessor MSI has unsupported source flags')
+    streams = {name for name, in metadata['streams']}
+    disks, cabinets, last = set(), set(), 0
+    if not metadata['media']:
+        raise ValueError('core predecessor MSI has no embedded media')
+    for disk, ending, cabinet, source in sorted(metadata['media'], key=lambda row: row[0]):
+        if (type(disk) is not int or type(ending) is not int or disk <= 0 or disk in disks or not last < ending <= 32767
+                or not isinstance(cabinet, str) or re.fullmatch(r'#[A-Za-z0-9][A-Za-z0-9_.-]{0,62}', cabinet) is None
+                or cabinet in cabinets or cabinet[1:] not in streams or source not in ('', None)):
+            raise ValueError('core predecessor MSI media must name only unique embedded cabinets')
+        disks.add(disk)
+        cabinets.add(cabinet)
+        last = ending
+    files, names, sequences = {}, set(), set()
+    for name, size, attributes, sequence in metadata['files']:
+        # A null File.Attributes has no override. MSI's native API returns
+        # MSI_NULL_INTEGER for a null or absent integer.
+        attributes = 0 if attributes in (None, -2147483648) else attributes
+        if (not isinstance(name, str) or re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.]{0,71}', name) is None
+                or name.endswith('.') or PureWindowsPath(name).is_reserved()
+                or name.casefold() in names or type(size) is not int or size < 0
+                or type(attributes) is not int or attributes < 0 or attributes & 0x2000
+                or not (flags & 2 or attributes & 0x4000)
+                or type(sequence) is not int or not 1 <= sequence <= last or sequence in sequences):
+            raise ValueError('core predecessor MSI File rows must have unique, embedded payloads')
+        files[name] = size
+        names.add(name.casefold())
+        sequences.add(sequence)
+    if not files:
+        raise ValueError('core predecessor MSI has no packaged files')
+    return files
+
+
+def check_predecessor_output(root, work_directories, xml):
+    import windows_signing
+
+    def fail_walk(error):
+        raise error
+
+    total, count = 0, 0
+    windows_signing.file_boundary.ordinary_path(xml, kind='file')
+    if xml.stat().st_nlink != 1 or xml.stat().st_size > PREDECESSOR_XML_LIMIT:
+        raise ValueError('core predecessor XML output is linked or exceeds its size limit')
+    total += xml.stat().st_size
+    for directory in work_directories:
+        windows_signing.file_boundary.ordinary_path(directory, kind='directory')
+        if not directory.resolve(strict=True).is_relative_to(root):
+            raise ValueError('core predecessor extractor left its private output root')
+        for folder, directories, files in os.walk(directory, followlinks=False, onerror=fail_walk):
+            physical = Path(folder)
+            for name in directories:
+                windows_signing.file_boundary.ordinary_path(physical / name, kind='directory')
+            for name in files:
+                member = physical / name
+                windows_signing.file_boundary.ordinary_path(member, kind='file')
+                info = member.stat()
+                if info.st_nlink != 1:
+                    raise ValueError('core predecessor extractor output is hard linked')
+                total += info.st_size
+            count += len(directories) + len(files)
+            if count > 32767 + 4096 or total > PREDECESSOR_TEMP_LIMIT:
+                raise ValueError('core predecessor extractor exceeded its output limits')
+
+
+def decompile_reviewed_predecessor(wix, msi, extracted, product, package, digest, environment):
+    import windows_signing
+    import wix_packages
+
+    windows_signing.file_boundary.ordinary_path(extracted, kind='directory')
+    windows_signing.file_boundary.ordinary_path(msi, kind='file')
+    root = extracted.resolve(strict=True)
+    if msi.resolve(strict=True).parent != root or not 0 < msi.stat().st_size <= PREDECESSOR_MSI_LIMIT:
+        raise ValueError('core predecessor MSI must be a bounded snapshot in its private attempt')
+    if _shipped_image(msi) != digest:
+        raise ValueError('core predecessor MSI differs from its admitted snapshot')
+    files = embedded_predecessor_files(windows_signing.predecessor_msi_metadata(msi), package, product)
+    budget = sum(files.values()) + 2 * msi.stat().st_size + PREDECESSOR_XML_LIMIT
+    if budget > PREDECESSOR_TEMP_LIMIT or shutil.disk_usage(root).free < budget:
+        raise ValueError('core predecessor extraction exceeds its output or free-space budget')
+
+    env = {key: value for key, value in (os.environ if environment is None else environment).items()
+           if key.upper() not in ('TMP', 'TEMP', 'TMPDIR', 'DOTNET_CLI_HOME', 'DOTNET_ADDITIONAL_DEPS',
+                                  'DOTNET_SHARED_STORE', 'DOTNET_STARTUP_HOOKS', 'COR_ENABLE_PROFILING',
+                                  'CORECLR_ENABLE_PROFILING')}
+    selected = shutil.which(wix, path=env.get('PATH', ''))
+    if selected is None or not Path(selected).is_absolute():
+        raise ValueError('core predecessor extraction requires the selected pinned WiX tool')
+    tool = Path(selected)
+    wix_proof = wix_packages.installed_tool_payload(tool)
+    tool_digest = _shipped_image(tool)
+    payload, working, scratch, xml = (root / name for name in ('files', 'intermediate', 'tool-temp', 'package.wxs'))
+    if {item.name for item in root.iterdir()} != {msi.name}:
+        raise ValueError('core predecessor extractor requires absent private output paths')
+    working.mkdir()
+    scratch.mkdir()
+    env.update(TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch), DOTNET_CLI_HOME=str(scratch),
+               DOTNET_CLI_TELEMETRY_OPTOUT='1', DOTNET_NOLOGO='1')
+    subprocess.run([str(tool), 'msi', 'decompile', str(msi), '-x', str(payload), '-o', str(xml),
+                    '-intermediateFolder', str(working)], check=True, cwd=root, env=env,
+                   timeout=PREDECESSOR_DECOMPILE_SECONDS)
+    if {item.name for item in root.iterdir()} != {msi.name, payload.name, working.name, scratch.name, xml.name}:
+        raise ValueError('core predecessor extractor output differs from its owned directory plan')
+    check_predecessor_output(root, (payload, working, scratch), xml)
+    if _shipped_image(tool) != tool_digest or wix_packages.installed_tool_payload(tool) != wix_proof:
+        raise ValueError('selected WiX tool changed during predecessor extraction')
+    return files
+
+
+def read_admitted_predecessor_msi(wix, msi, extracted, product, *, environment=None, group=None, digest=None):
+    import windows_signing
+
+    if group is None:
+        subprocess.run([wix, 'msi', 'decompile', str(msi), '-x', str(extracted / 'files'),
+                        '-o', str(extracted / 'package.wxs')], check=True,
+                       **({'env': environment} if environment is not None else {}))
+    else:
+        expected = decompile_reviewed_predecessor(wix, msi, extracted, product, group[0], digest, environment)
+    actual, _, _, tree = windows_signing.msi_member_readback(extracted)
+    package = next(node for node in tree.iter() if node.tag.rsplit('}', 1)[-1] == 'Package')
+    if package.get('ProductCode') != product:
+        raise ValueError('prior MSI ProductCode differs from admitted predecessor')
+    if group is not None:
+        if {row['id']: row['bytes'] for row in actual['files']} != expected:
+            raise ValueError('core predecessor extracted File rows differ from the database')
+        check_upgrade_predecessor_programs(group, package.get('Version'), actual)
+        if _shipped_image(msi) != digest:
+            raise ValueError('core predecessor MSI changed during readback')
+    return actual
+
+
+def read_published_standalone_predecessor(source, raw, expected, checked, destination, wix, signtool, environment):
+    import windows_signing
+
+    path, release, asset, size, digest, product = raw
+    original = Path(path)
+    group = expected.get(digest)
+    if (group is None or digest in checked or any(not re.fullmatch('[1-9][0-9]{0,11}', value) for value in (release, asset, size))
+            or not re.fullmatch(r'\{[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}\}', product)):
+        raise ValueError('standalone predecessor has no matching reviewed package input')
+    pin = dict(name=original.name, release_id=int(release), id=int(asset), bytes=int(size), sha256=digest)
+    if pin['bytes'] > PREDECESSOR_MSI_LIMIT:
+        raise ValueError('standalone predecessor exceeds the MSI size limit')
+    published_certificate = published_core_predecessor(source, group[0], pin)
+    policy = json.loads((HERE / 'certum_simplysign.json').read_bytes())
+    publisher = windows_signing.identity(policy)
+    if any(published_certificate.get(key) != publisher[key] for key in ('sha1', 'sha256', 'subject', 'issuer')):
+        raise ValueError('standalone core predecessor publisher differs from the existing signing policy')
+    destination.mkdir()
+    snapshot = destination / pin['name']
+    snapshot_published_msi(original, snapshot, pin)
+    tool = windows_signing.prepared_signing_tool(signtool)
+    proof = windows_signing.verify(snapshot, policy, tool)
+    windows_signing.prepared_signing_tool(tool)
+    if any(proof[key] != pin[key] for key in ('name', 'bytes', 'sha256')):
+        raise ValueError('standalone predecessor changed during signature verification')
+    read_admitted_predecessor_msi(wix, snapshot, destination, product, environment=environment, group=group, digest=digest)
+    return digest
+
+
+def read_core_package_programs(wix, msi, expected=None, *, historical=False, predecessors=None):
+    import windows_signing
+    with tempfile.TemporaryDirectory(prefix='oa-core-programs-') as folder:
+        extraction = Path(folder)
+        subprocess.run([wix, 'msi', 'decompile', str(msi), '-x', str(extraction / 'files'),
+                        '-o', str(extraction / 'package.wxs')], check=True, capture_output=True)
+        actual, members, _, tree = windows_signing.msi_member_readback(extraction)
+        canonical = check_package_program_readback(actual, tree, expected, historical=historical)
+        if predecessors is not None:
+            programs = core_program_file_rows(actual)
+            for name in sorted(PACKAGE_RUNTIME_PROGRAMS):
+                path, _, _ = members[('File', programs[name]['id'])]
+                try:
+                    _shipped_image(path, predecessors)
+                except ValueError as error:
+                    raise ValueError('compiled core runtime differs from its reviewed predecessor table') from error
+        return canonical
+
+
 def prebuilt(binaries, kind, path):
     if binaries is None or kind != "gobuild":
         return None
@@ -163,64 +594,23 @@ def prebuilt(binaries, kind, path):
     return p if p.is_file() else None
 
 
-# The private checkout carries the picture engine providers beside this
-# packager. Setup's picture plan installs the core's PyTorchImage feature on a
-# Strix Halo computer and LemonadeImage elsewhere, so an x64 package built
-# from this checkout's sources always receives the two provider-only
-# features. TheNoise is not shipped (owner 2026-11-11). A --bin package takes
-# the programs from --bin, and the published tree, which has no provider
-# source here, keeps its explicit --src. The PyTorch runtime input ZIP (pytorch_engine.py) is never a
-# core payload: it is a separate release component Setup downloads.
-PROVIDER_SOURCES = HERE.parent / "openabstractions-flat"
-LEMONADE_IMAGE_SOURCE = PROVIDER_SOURCES / "abstraction-provider-lemonade"
-PYTORCH_IMAGE_SOURCE = PROVIDER_SOURCES / "abstraction-provider-pytorch"
-
-
-def lemonade_image_declaration(declaration, pins):
-    """Declare reviewed picture recipes; storage evidence decides installation."""
-    declaration = json.loads(json.dumps(declaration))
-    provider = next(p for p in declaration['providers'] if p['name'] == 'lemonade-image')
-    qualified = pins['qualified_model']
-    models = [(qualified['id'], [
-        {'role': role, 'sha256': qualified[key]}
-        for role, key in (('main', 'main_sha256'), ('text_encoder', 'encoder_sha256'), ('vae', 'vae_sha256'))])]
-    models += [(model['id'], model['files']) for model in pins['declared_models']]
-    provider['models'] = ([{'modality': 'image', 'model': name} for name, _ in models]
-                          + [model for model in provider['models'] if model['modality'] != 'image'])
-    # The speech recipes stay as the provider's reviewed table declares them.
-    provider['recipes'] = [
-        {'model': name, 'engine': 'sdcpp', 'modalities': ['image'],
-         'objects': [{'role': file['role'], 'digest': 'sha256:' + file['sha256'], 'store': '', 'object': ''}
-                     for file in files]}
-        for name, files in models] + [recipe for recipe in provider['recipes'] if 'image' not in recipe['modalities']]
-    return declaration
-
-
-def checkout_sources(src, arch, binaries, lemonade=LEMONADE_IMAGE_SOURCE, pytorch=PYTORCH_IMAGE_SOURCE):
-    """src with the checkout's lemonadeimage and pytorchimage sources added
-    for an x64 source build. An explicit --src keeps its folder."""
-    if arch != "x64" or binaries is not None:
-        return src
-    src = dict(src)
-    for source, root, program in (("lemonadeimage", lemonade, "lemonaded"),
-                                  ("pytorchimage", pytorch, "pytorchd")):
-        if source not in src and (root / "go" / "cmd" / program).is_dir():
-            src[source] = root
-    return src
-
-
 LOCAL_PACKAGE_VARIABLES = ('github.com/openabstractions/abstractions/monitor/internal/setup.LocalPackageFolder',
                            'github.com/openabstractions/abstractions/monitor/internal/setup.LocalPackageAssetsSHA256')
 
 
-def local_package_flags(local_packages):
+def local_package_flags(local_packages, *, preview_core=False):
     """Link a private preview's package folder and its pin document's SHA-256 into the Panel."""
     if local_packages is None:
         return ''
     folder, digest = local_packages
-    if (not Path(folder).is_absolute() or "'" in folder or not re.fullmatch('[0-9a-f]{64}', digest)
-            or hashlib.sha256((Path(folder) / 'adopter_assets.json').read_bytes()).hexdigest() != digest):
-        raise ValueError('local packages need an absolute folder whose adopter_assets.json has the given SHA-256')
+    invalid = 'local packages need an absolute folder whose adopter_assets.json has the given SHA-256'
+    if not Path(folder).is_absolute() or "'" in folder or not re.fullmatch('[0-9a-f]{64}', digest):
+        raise ValueError(invalid)
+    raw = (Path(folder) / 'adopter_assets.json').read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError(invalid)
+    if preview_core:
+        refuse_preview_comfyui_pins(raw)
     return ''.join(" -X '" + name + '=' + value + "'" for name, value in zip(LOCAL_PACKAGE_VARIABLES, (folder, digest)))
 
 
@@ -229,6 +619,7 @@ def local_package_flags(local_packages):
 # surfaces, and each build links its own version resource
 # (monitor/internal/panelres, monitor/internal/presenterres).
 GO_TAGS = {'tools/Abstraction Panel.exe': 'panel', 'tools/OpenAbstractions Presenter.exe': 'presenter'}
+PREVIEW_CORE_FLAG = ' -X github.com/openabstractions/abstractions/monitor/internal/setup.previewCore=1'
 
 
 def ldflags(subsystem):
@@ -248,7 +639,7 @@ def included_provider_names(arch, available_names):
     return [path.removeprefix('tools/') for feature, path, kind, source, package, _, _ in rows('payload.tsv')
             if kind == 'gobuild' and path.startswith('tools/') and path.endswith('.exe')
             and path.removeprefix('tools/') in available and payload_program_role(source, package) == 'provider'
-            and included_payload(path, feature, arch, 'pytorchd.exe' in available, 'modelhostd.exe' in available)]
+            and included_payload(path, feature, arch, 'modelhostd.exe' in available)]
 
 
 def verify_shipped_runtime_cohort(programs, arch, *, require_runtime=False):
@@ -279,15 +670,9 @@ def windows_go_environment(base):
     return sdk.sdk_environment(receipt, base), sdk, receipt
 
 
-def included_payload(path, feature, arch, pytorch_program, host_program):
+def included_payload(path, feature, arch, host_program):
     """Existing architecture/provider-presence exclusions for one payload row."""
-    if path in PYTORCH_PAYLOAD and (arch != 'x64' or not pytorch_program):
-        return False
-    if path in MODELHOST_ENGINE_PAYLOAD and (arch != 'x64' or not host_program):
-        return False
-    if feature == 'lemonadeimage' and arch != 'x64':
-        return False
-    return True
+    return not (path in MODELHOST_ENGINE_PAYLOAD and (arch != 'x64' or not host_program))
 
 
 def require_admitted_panel(src, binaries):
@@ -375,17 +760,24 @@ def agent_release_object(source, out, arch, environment, channel, version):
         object_path.unlink(missing_ok=True)
 
 
-def installer_gateway_history(priors, destination, wix='wix', *, environment=None):
+def installer_gateway_history(priors, destination, wix='wix', *, environment=None,
+                              upgrade_predecessors=None, standalone=(), source=None, signtool=None,
+                              preview=False, arch=None, routes=frozenset()):
     """Producer-only inputs: exact admitted receipt hash and predecessor product.
 
     No runtime pathname becomes authority. The current signed Panel carries the
     extracted pins; absent explicit qualified predecessors the list stays empty.
     """
     import re
-    import windows_signing
     if len(priors) > 8:
         raise ValueError('at most eight admitted predecessor bundles')
-    pins, seen = [], set()
+    if standalone and (upgrade_predecessors is None or source is None or not signtool):
+        raise ValueError('standalone predecessor requires the reviewed source and selected signature verifier')
+    if standalone:
+        import windows_signing
+
+        signtool = windows_signing.prepared_signing_tool(signtool)
+    pins, seen, checked_programs = [], set(), set()
     for index, (receipt_name, expected_receipt, product) in enumerate(priors):
         receipt = Path(receipt_name).resolve()
         if not re.fullmatch('[0-9a-f]{64}', expected_receipt) or not re.fullmatch(r'\{[0-9A-F]{8}-(?:[0-9A-F]{4}-){3}[0-9A-F]{12}\}', product) or product in seen:
@@ -397,7 +789,17 @@ def installer_gateway_history(priors, destination, wix='wix', *, environment=Non
         core = [row for row in prior['chain'] if row['id'] == 'OpenAbstractions']
         if len(core) != 1:
             raise ValueError('prior bundle needs one core MSI')
-        for pin in (prior['bundle'], core[0]):
+        core_pin = core[0]
+        group = (upgrade_predecessors or {}).get(core_pin['sha256'])
+        msi = receipt.parent / core_pin['name']
+        if group is not None:
+            if core_pin['sha256'] in checked_programs:
+                raise ValueError('core predecessor package appears more than once')
+            if type(core_pin['bytes']) is not int or not 0 < core_pin['bytes'] <= PREDECESSOR_MSI_LIMIT:
+                raise ValueError('bundled predecessor exceeds the MSI size limit')
+            extracted = destination / ('prior-' + str(index))
+            extracted.mkdir()
+        for pin in (prior['bundle'], core_pin):
             if Path(pin['name']).name != pin['name'] or '/' in pin['name'] or '\\' in pin['name']:
                 raise ValueError('prior bundle member must be a sibling leaf')
             member = receipt.parent / pin['name']
@@ -406,15 +808,19 @@ def installer_gateway_history(priors, destination, wix='wix', *, environment=Non
             data = member.read_bytes()
             if len(data) != pin['bytes'] or hashlib.sha256(data).hexdigest() != pin['sha256']:
                 raise ValueError('prior bundle member differs from its admitted receipt')
-        extracted = destination / ('prior-' + str(index))
-        extracted.mkdir()
-        subprocess.run([wix, 'msi', 'decompile', str(receipt.parent / core[0]['name']),
-                        '-x', str(extracted / 'files'), '-o', str(extracted / 'package.wxs')], check=True,
-                       **({'env':environment} if environment is not None else {}))
-        actual, _, _, tree = windows_signing.msi_member_readback(extracted)
-        package = next(node for node in tree.iter() if node.tag.rsplit('}', 1)[-1] == 'Package')
-        if package.get('ProductCode') != product:
-            raise ValueError('prior MSI ProductCode differs from admitted predecessor')
+            if pin is core_pin and group is not None:
+                # Decompile the copy of the exact bytes just checked, inside
+                # the producer's empty private destination. Never install it.
+                msi = extracted / 'source.msi'
+                with msi.open('xb') as held:
+                    held.write(data)
+        if group is None:
+            extracted = destination / ('prior-' + str(index))
+            extracted.mkdir()
+        actual = read_admitted_predecessor_msi(wix, msi, extracted, product, environment=environment,
+                                              group=group, digest=core_pin['sha256'])
+        if group is not None:
+            checked_programs.add(core_pin['sha256'])
         gateways = [row for row in actual['files'] if row['path'].endswith('/OpenAbstractions/tools/openabstractions-mcp.exe')]
         if len(gateways) != 1:
             raise ValueError('prior core needs one installed gateway identity')
@@ -423,12 +829,20 @@ def installer_gateway_history(priors, destination, wix='wix', *, environment=Non
                          bundle_sha256=prior['bundle']['sha256'], gateway_id=gateway['id'], gateway_path=gateway['path'],
                          gateway_sha256=gateway['sha256'], gateway_bytes=gateway['bytes']))
         seen.add(product)
+    for index, package in enumerate(standalone):
+        recorded = read_published_standalone_predecessor(source, package, upgrade_predecessors, checked_programs,
+                                                         destination / ('standalone-' + str(index)), wix,
+                                                         signtool, environment)
+        checked_programs.add(recorded)
+    if upgrade_predecessors is not None:
+        require_checked_predecessors(upgrade_predecessors, checked_programs, preview=preview,
+                                     arch=arch, routes=routes)
     return json.dumps(dict(schema=1, predecessors=pins), sort_keys=True, separators=(',', ':')).encode()
 
 
 @contextmanager
-def installer_history_object(source, out, arch, environment, priors, wix='wix'):
-    if not priors:
+def installer_history_object(source, out, arch, environment, history):
+    if history is None:
         yield
         return
     source = source.resolve()
@@ -444,9 +858,8 @@ def installer_history_object(source, out, arch, environment, priors, wix='wix'):
     try:
         with tempfile.TemporaryDirectory(prefix='oa-installer-history-', dir=out) as temporary:
             folder = Path(temporary).resolve()
-            body = installer_gateway_history(priors, folder, wix)
             payload = folder / 'history.json'
-            payload.write_bytes(body)
+            payload.write_bytes(history)
             output = folder / ('rsrc_windows_' + GOARCH[arch] + '.syso')
             go = str(Path(environment['GOROOT']) / 'bin/go.exe') if 'GOROOT' in environment else 'go'
             host = resource_host_environment(environment)
@@ -463,18 +876,23 @@ def installer_history_object(source, out, arch, environment, priors, wix='wix'):
             object_path.write_bytes(original)
 
 
-def stage(src, out, arch, binaries=None, agent_channel=None, agent_version=None, installer_priors=(), wix='wix',
-          program_proof=None, local_packages=None):
+def stage(src, out, arch, binaries=None, agent_channel=None, agent_version=None, installer_history=None,
+          program_proof=None, local_packages=None, preview_core=False):
     # A private preview passes its package folder as an argument; an
     # environment variable must never reach a release Panel.
     if 'OA_LOCAL_PACKAGE_FOLDER' in os.environ:
         raise ValueError('OA_LOCAL_PACKAGE_FOLDER is set; only a private preview links a package folder, by argument')
-    package_flags = local_package_flags(local_packages)
+    panel_flags = local_package_flags(local_packages, preview_core=preview_core)
+    if preview_core:
+        if any(prebuilt(binaries, 'gobuild', path) is not None for path in GO_TAGS):
+            raise ValueError('preview core must link the Panel and Presenter from source')
+        if 'panel' in src:
+            check_preview_catalogue(src['panel'])
+        panel_flags += PREVIEW_CORE_FLAG
     release_metadata = agent_release_inputs(agent_channel, agent_version)
     panel_appmodel_input(src, arch, binaries)
     go_env = None
     sdk = receipt = None
-    pytorch_program = prebuilt(binaries, "gobuild", "tools/pytorchd.exe") is not None or "pytorchimage" in src
     host_program = prebuilt(binaries, "gobuild", "tools/modelhostd.exe") is not None or "modelhost" in src
     engine_root = src.get("modelhostengine")
     engine_bundle = engine_root / MODELHOST_ENGINE_NAME if engine_root else None
@@ -506,7 +924,7 @@ def stage(src, out, arch, binaries=None, agent_channel=None, agent_version=None,
             expected_provider_names = {row[1].removeprefix('tools/') for row in payload_rows
                 if row[2] == 'gobuild' and row[1].startswith('tools/') and row[1].endswith('.exe')
                 and payload_program_role(row[3], row[4]) == 'provider'
-                and included_payload(row[1], row[0], arch, pytorch_program, host_program)
+                and included_payload(row[1], row[0], arch, host_program)
                 and prebuilt(binaries, row[2], row[1]) is not None}
             if set(program_proof['provider_images']) != expected_provider_names:
                 raise ValueError('producer provider record differs from staged executable roster')
@@ -530,7 +948,7 @@ def stage(src, out, arch, binaries=None, agent_channel=None, agent_version=None,
     payload_rows.sort(key=lambda row: payload_program_role(row[3], row[4]) == 'runtime')
     provider_names = []
     for feature, path, kind, source, frm, _, subsystem in payload_rows:
-        if not included_payload(path, feature, arch, pytorch_program, host_program):
+        if not included_payload(path, feature, arch, host_program):
             dropped.append(path)
             continue
         ready = prebuilt(binaries, kind, path)
@@ -539,8 +957,9 @@ def stage(src, out, arch, binaries=None, agent_channel=None, agent_version=None,
             continue
         dst = out / "payload" / path
         dst.parent.mkdir(parents=True, exist_ok=True)
+        panel_history = installer_history if path == 'tools/Abstraction Panel.exe' else None
         if ready is not None:
-            if installer_priors and path == 'tools/Abstraction Panel.exe':
+            if panel_history is not None:
                 raise ValueError('installer predecessor pins must be linked by the Panel source producer before signing')
             if release_metadata and path == 'tools/openabstractions-mcp.exe':
                 raise ValueError('agent release metadata must be embedded by the source producer before signing')
@@ -554,11 +973,11 @@ def stage(src, out, arch, binaries=None, agent_channel=None, agent_version=None,
             with agent_release_object(src[source], out, arch, go_env,
                                       agent_channel if path == 'tools/openabstractions-mcp.exe' else None,
                                       agent_version if path == 'tools/openabstractions-mcp.exe' else None), installer_history_object(
-                                          src[source], out, arch, go_env, installer_priors if path == 'tools/Abstraction Panel.exe' else (), wix):
+                                          src[source], out, arch, go_env, panel_history):
                 flags = ldflags(subsystem)
                 if path in GO_TAGS:
                     # The presenter runs Setup's sign-in duties too.
-                    flags += package_flags
+                    flags += panel_flags
                 runtime_images = None
                 if payload_program_role(source, frm) == 'runtime':
                     runtime_images = shipped_provider_images(out / 'payload/tools', provider_names)
@@ -572,14 +991,6 @@ def stage(src, out, arch, binaries=None, agent_channel=None, agent_version=None,
                     env=go_env)
                 if runtime_images is not None:
                     verify_shipped_runtime_record(dst, runtime_images)
-        elif path == "tools/declarations/lemonade-image.json":
-            declaration = json.loads((src[source] / frm).read_text(encoding='utf-8'))
-            provider_source = src.get('lemonadeimage', LEMONADE_IMAGE_SOURCE)
-            pins_path = provider_source / 'packaging/windows-amd64.json'
-            if not pins_path.is_file():
-                pins_path = HERE / 'lemonade-image-pin.json'
-            pins = json.loads(pins_path.read_text(encoding='utf-8'))
-            dst.write_text(json.dumps(lemonade_image_declaration(declaration, pins), indent=2) + '\n', encoding='utf-8')
         else:
             shutil.copyfile(src[source] / frm, dst)
         if (kind == 'gobuild' and path.startswith('tools/') and path.endswith('.exe')
@@ -599,11 +1010,11 @@ def stage(src, out, arch, binaries=None, agent_channel=None, agent_version=None,
 
 
 PREVIEW_STAGES = ('actions-native', 'appmodel-native', 'panel-resources', 'panel-resource-readback',
-                  'npm', 'opencode-native', 'opencode-package', 'core', 'core-readback', 'bundle')
+                  'core', 'core-readback', 'bundle')
 PREVIEW_SOURCE_CHECKS = ('installer.test_setup_runtime', 'installer.test_runtime_candidate',
                          'installer.test_upgrade_sequence', 'installer.test_upgrade_log')
 PREVIEW_FILES = frozenset(('python', 'wix', 'bal', 'util', 'ui', 'actions_receipt', 'go_sdk', 'node',
-    'npm', 'cl', 'rc', 'cvtres', 'link', 'vcvars', 'cmd', 'ipc', 'opencode_desktop', 'parser', 'claude_validator'))
+    'cl', 'rc', 'cvtres', 'link', 'vcvars', 'cmd', 'ipc', 'claude_validator'))
 PREVIEW_STAGE_SECONDS = 600
 PREVIEW_CHECK_SECONDS = 240
 
@@ -629,76 +1040,6 @@ def preview_pin(path):
     return {'path': str(path), 'sha256': digest, 'bytes': path.stat().st_size}
 
 
-def preview_catalog_packages(base, opencode, out, version):
-    """Add the compiled per-user MSI to this preview's private Catalog pins."""
-    from installer.apps.build_app import member_segments
-    from scripts.file_boundary import ordinary_path
-
-    manifest = json.loads((base/'adopter_assets.json').read_bytes())
-    extensions = manifest.get('extensions', [])
-    if (manifest.get('schema') != 2 or manifest.get('release_tag') != 'v'+version
-            or any(row['id'] == 'opencode' for row in extensions)):
-        raise ValueError('preview Catalog needs its original schema-2 package pins')
-    app = json.loads((opencode/'bundle-app.json').read_bytes())
-    readback = json.loads((opencode/'msi-readback.json').read_bytes())['package']
-    leaf = 'opencode-'+version+'.msi'
-    image = opencode/leaf
-    if (app['id'] != 'opencode' or Path(app['file']) != image or readback['Scope'] != 'perUser'
-            or readback['Version'] != version or not re.fullmatch(r'\{[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}\}', readback['ProductCode'])):
-        raise ValueError('preview Catalog needs the exact compiled OpenCode MSI identity')
-    package = {'id':'opencode', 'file':leaf, 'version':version, 'product_code':readback['ProductCode'],
-               'sha256':app['sha256'], 'bytes':app['bytes']}
-    files = [(image, package)]
-    for row in manifest['apps']:
-        for role in ('binary', 'source'):
-            if row.get(role+'_zip'):
-                files.append((base/row[role+'_zip'], {'file':row[role+'_zip'],
-                    'sha256':row[role+'_sha256'], 'bytes':row[role+'_bytes']}))
-    files.extend((base/row['file'], row) for row in extensions)
-    # The staged Catalog is consumed on Windows. Reserve its manifest and
-    # reject names that would collide there even on a case-sensitive host.
-    names = {PureWindowsPath('adopter_assets.json')}
-    for source, row in files:
-        name = row['file']
-        key = PureWindowsPath(name)
-        if not re.fullmatch(r'[A-Za-z0-9_.-]+', name) or key in names:
-            raise ValueError('preview Catalog package filename is unsafe or duplicated')
-        member_segments(name)
-        names.add(key)
-        try:
-            ordinary_path(source, kind='file')
-        except (OSError, ValueError) as error:
-            raise ValueError('preview Catalog package is missing or redirected: '+name) from error
-        actual = preview_pin(source)
-        if any(actual[key] != row[key] for key in ('bytes', 'sha256')):
-            raise ValueError('preview Catalog package differs from its producer: '+name)
-    out.mkdir()
-    for source, row in files:
-        target = out/row['file']
-        with source.open('rb') as original, target.open('xb') as staged:
-            shutil.copyfileobj(original, staged)
-        actual = preview_pin(target)
-        if any(actual[key] != row[key] for key in ('bytes', 'sha256')):
-            raise ValueError('preview Catalog copy differs from its producer: '+row['file'])
-
-    # Windows Installer retains PackageCode even when its cache changes the
-    # container bytes. Read it from the private, verified Catalog copy.
-    staged_image = out/leaf
-    reader = preview_owner(HERE/'windows_signing.py', 'oa_preview_msi_identity')
-    before = preview_pin(ordinary_path(staged_image, kind='file'))
-    if any(before[key] != package[key] for key in ('bytes', 'sha256')):
-        raise ValueError('preview Catalog OpenCode MSI copy changed before identity read')
-    identity = reader.msi_catalogue_identity(staged_image)
-    if preview_pin(ordinary_path(staged_image, kind='file')) != before:
-        raise ValueError('preview Catalog OpenCode MSI copy changed during identity read')
-    if identity['version'] != version or identity['product_code'] != package['product_code']:
-        raise ValueError('preview Catalog OpenCode MSI identity differs from its producer')
-    package['package_code'] = identity['package_code']
-    manifest['extensions'] = [*extensions, package]
-    with (out/'adopter_assets.json').open('x', encoding='utf-8') as stream:
-        stream.write(json.dumps(manifest, indent=2)+'\n')
-
-
 def preview_git(root, *arguments):
     owner = preview_owner(root/'scripts/git_env.py', 'oa_preview_git_environment')
     result = subprocess.run(['git', *arguments], cwd=root, env=owner.clean_git_environment(), text=True,
@@ -710,9 +1051,10 @@ def preview_git(root, *arguments):
 
 def preview_generated(root):
     """The existing Panel generator's fixed source outputs, restored by this owner."""
-    paths = [root/'monitor'/name for name in ('panel.rc', 'presenter.rc', 'panel-application.json', 'internal/panelres/rsrc_windows_amd64.syso')]
-    paths += [root/member for member in preview_git(root, 'ls-files', '--', 'monitor/static/native-sdk').splitlines()]
-    return paths
+    from release.build import PANEL_GENERATED_SDK, panel_generated_paths
+
+    sdk = preview_git(root, 'ls-files', '--', PANEL_GENERATED_SDK).splitlines()
+    return [root / path for path in panel_generated_paths(sdk)]
 
 
 def preview_source(root, source, *, generated=False):
@@ -752,7 +1094,7 @@ def preview_inputs(path, root, *, generated=False):
     plain_path(output)
     if 'claude_validator' not in data['inputs']:
         raise ValueError('preview requires a pinned claude_validator for canonical Claude Mod validation before packaging')
-    if set(data['inputs']) != PREVIEW_FILES or set(data['directories']) != {'node_sdk','dependency_cache','modelhostengine'}:
+    if set(data['inputs']) != PREVIEW_FILES or set(data['directories']) != {'node_sdk','modelhostengine'}:
         raise ValueError('preview input roles differ from the existing Windows producers')
     pins, errors = {}, []
     def admit(row, role=None):
@@ -813,8 +1155,8 @@ def preview_inputs(path, root, *, generated=False):
         except (OSError, ValueError, KeyError, TypeError) as error:
             errors.append(str(error))
     if not Path(data['go_cache']).is_absolute():errors.append('preview Go cache must be absolute')
-    # Setup installs pinned release assets found in this folder (ComfyUI and
-    # the PyTorch component before publication); see setup.LocalPackageFolder.
+    # Setup installs pinned release assets found in this folder (the PyTorch
+    # component before publication); see setup.LocalPackageFolder.
     packages = data.get('local_packages')
     if packages is not None and (not isinstance(packages, str) or not Path(packages).is_absolute()
                                  or not Path(packages).is_dir() or "'" in packages):
@@ -904,7 +1246,7 @@ def preview_environment(data, root):
     for role, selected in (('cl','compiler'),('vcvars','vcvars'),('cmd','cmd')):
         if not same_existing_file(inputs[role]['path'],expected[selected]):
             raise ValueError('preview selected tool differs from existing native owner: '+role)
-    env['PATH'] = os.pathsep.join(dict.fromkeys(str(Path(inputs[key]['path']).parent) for key in ('node','npm','wix','cl','rc','cvtres','link'))) + os.pathsep + env['PATH']
+    env['PATH'] = os.pathsep.join(dict.fromkeys(str(Path(inputs[key]['path']).parent) for key in ('node','wix','cl','rc','cvtres','link'))) + os.pathsep + env['PATH']
     return env, {**go_pins,str(Path(receipt['go'])):preview_pin(receipt['go'])['sha256']}
 
 
@@ -974,7 +1316,7 @@ def preview_run(data, root, spec_path, pins, env, *, run_source=None, validation
         'source_sha':data['source_sha'],'arch':data['arch'],'priors':data['priors'],
         'signed':False,'qualified':False,'stage_receipts':[],'appmodel_build':str(preview_appmodel(root,data)),
         'stage_budget_seconds':PREVIEW_STAGE_SECONDS,
-        'stage_budget_basis':f'ten producer stages at {PREVIEW_STAGE_SECONDS}s each, plus source-checks and normal-validator at {PREVIEW_CHECK_SECONDS}s each and Claude dependency discovery/validation at {PREVIEW_CHECK_SECONDS}s each; finite producer ceiling unmeasured',
+        'stage_budget_basis':f'seven producer stages at {PREVIEW_STAGE_SECONDS}s each, plus source-checks and normal-validator at {PREVIEW_CHECK_SECONDS}s each and Claude dependency discovery/validation at {PREVIEW_CHECK_SECONDS}s each; finite producer ceiling unmeasured',
         'prior_qualification':'not established; explicit receipt/package pins and MSI ProductCode are checked'}}
     def save():marker.write_text(json.dumps(result,indent=2),encoding='utf-8')
     originals = {path:path.read_bytes() if path.exists() else None for path in preview_generated(root)}
@@ -1003,9 +1345,6 @@ def preview_run(data, root, spec_path, pins, env, *, run_source=None, validation
             print('Preview stage: '+name,flush=True)
             go_phase = name in ('claude-mod-dependencies','claude-mod-validation')
             selected_pins = validation_pins if go_phase and validation_pins is not None else pins
-            if name in ('core','bundle') and data.get('local_packages'):
-                assets = output/'catalog-packages/adopter_assets.json'
-                selected_pins = {**selected_pins, str(assets):preview_pin(assets)['sha256']}
             roster = [{'path':path,'sha256':digest,'bytes':Path(path).stat().st_size} for path,digest in selected_pins.items()]
             if len(selected_pins) > 1024 or len(json.dumps(roster).encode()) > 220 << 10:
                 raise ValueError('preview selected input roster exceeds the existing finite source receipt bound')
@@ -1061,9 +1400,9 @@ def preview_main(arguments):
     parser = argparse.ArgumentParser(description='Build one private unsigned, UNQUALIFIED Windows Setup through the existing bounded source owner.',
         epilog='Spec: preview={"kind":"private-unqualified"}; source_sha, version, arch="x64", output (fresh .forks/evidence/<task>/build), go_cache; '
         'inputs maps each of '+', '.join(sorted(PREVIEW_FILES))+' to {path,sha256,bytes}; '
-        'directories maps node_sdk,dependency_cache,bootstrap,modelhostengine to {path,sha256} using stage_qualify.directory_digest; '
+        'directories maps node_sdk,modelhostengine to {path,sha256} using stage_qualify.directory_digest; '
         'priors is an ordered nonempty list of [receipt-path,receipt-sha256,ProductCode]. '
-        f'Ten producer stages have {PREVIEW_STAGE_SECONDS}s each; source-checks and normal-validator have {PREVIEW_CHECK_SECONDS}s each. '
+        f'Seven producer stages have {PREVIEW_STAGE_SECONDS}s each; source-checks and normal-validator have {PREVIEW_CHECK_SECONDS}s each. '
         f'Claude-mod-validation has {PREVIEW_CHECK_SECONDS}s before producers and requires the pinned claude_validator; '
         f'its selected Go dependency discovery has a separate {PREVIEW_CHECK_SECONDS}s bound. '
         'it runs the existing canonical native manifest fixture in validate-only mode with disposable configuration. '
@@ -1100,7 +1439,7 @@ def preview_main(arguments):
         generated = set(preview_generated(root))
         for member in preview_git(root,'ls-files','--','installer','mcp-gateway/go.mod','mcp-gateway/go.sum','monitor/icon/gen','scripts/build_node_addon.py',
                 'scripts/npm_packages.py','scripts/windows_native.py','scripts/git_env.py','scripts/stage_qualify.py',
-                'scripts/file_boundary.py','scripts/windows_go_sdk.py','release/testing','adopters/opencode/installer',
+                'scripts/file_boundary.py','scripts/windows_go_sdk.py','release/build.py','release/testing',
                 'research/ci76/redist-candidate.yml','research/ci76/redist-service-check.yml',
                 'scripts/train/steps/run_linux_installed_lifecycle.py',
                 'go.work','go.work.sum','LICENSE').splitlines():
@@ -1197,7 +1536,7 @@ def preview_stage(name, data, root, env):
     # Reuse the exact compiler environment selected by the existing native owner.
     captured = preview_capture_vcvars(root,inputs['vcvars'],env)
     native_env = preview_merge_vcvars(env,captured)
-    for role in ('cl','rc','cvtres','link','node','npm'):
+    for role in ('cl','rc','cvtres','link','node'):
         actual = shutil.which(inputs[role].name,path=native_env.get('PATH'))
         if actual is None or not same_existing_file(actual,inputs[role]):
             raise ValueError('preview compiler environment differs from pinned '+role)
@@ -1206,23 +1545,20 @@ def preview_stage(name, data, root, env):
     for key in ('CC','CXX'):core_env.pop(key,None)
     python = inputs['python']
     assembler = preview_owner(root/'installer/apps/build_bundle.py','oa_preview_bundle_owner')
-    appmodel = preview_appmodel(root,data); npm = out/'npm'; oc = out/'opencode'; core = out/'core'
+    appmodel = preview_appmodel(root,data); core = out/'core'
     if name == 'actions-native':
         authority = out/'prior-authority';authority.mkdir()
         # ProductCode and prior physical bytes are checked before native compilation.
         (authority/'history.json').write_bytes(installer_gateway_history(data['priors'],authority,str(inputs['wix'])))
         actions = out/'actions';actions.mkdir()
-        packages = data.get('local_packages')
-        catalog_maintenance = packages is not None
-        if catalog_maintenance:
-            assembler.preview_catalog_document(packages,version)
-        facts = assembler.setup_actions_inputs(catalog_maintenance=catalog_maintenance)
+        # Preview Setup plans as release Setup does (release/build.py).
+        facts = assembler.setup_actions_inputs(catalog_maintenance=True)
         admitted = json.loads(inputs['actions_receipt'].read_bytes())
         if admitted.get('inputs') != facts['inputs']:
             raise ValueError('admitted actions receipt differs from current source/role map')
         (actions/'actions_map.h').write_text(facts['header'],encoding='utf-8',newline='\n')
         roles = [row['id'] for row in facts['inputs']['map']]
-        run(assembler.bundle_actions_compile(roles,actions,str(inputs['cl']),catalog_maintenance=catalog_maintenance),native_env)
+        run(assembler.bundle_actions_compile(roles,actions,str(inputs['cl']),catalog_maintenance=True),native_env)
         pin = preview_pin(actions/facts['output'])
         (actions/'native-receipt.json').write_text(json.dumps({'schema':1,'inputs':facts['inputs'],
             'native':{'name':facts['output'],'sha256':pin['sha256'],'bytes':pin['bytes']}}),encoding='utf-8')
@@ -1252,13 +1588,14 @@ def preview_stage(name, data, root, env):
         sources = {'charter':root,'panel':root,'modelpack':root/'openabstractions-flat/abstraction-provider-kit',
             'localstores':root/'openabstractions-flat/abstraction-storage-over-local-stores',
             'modelhost':root/'openabstractions-flat/abstraction-provider-modelhost',
+            'modelbridge':root/'openabstractions-flat/abstraction-provider-modelbridge',
             'modelhostengine':directories['modelhostengine'],'ipclibrary':inputs['ipc'].parent,'appmodellibrary':appmodel}
         argv = [python,'-B',root/'installer/build.py','--arch',data['arch'],'--version',version,
-                '--wix',inputs['wix'],'--ext',inputs['ui'],'--out',core]
+                '--preview-core','--wix',inputs['wix'],'--ext',inputs['ui'],'--out',core]
         for key,path in sources.items():argv += ['--src',key+'='+str(path)]
         for triple in data['priors']:argv += ['--installer-prior',*triple]
         if data.get('local_packages'):
-            packages = out/'catalog-packages'
+            packages = Path(data['local_packages'])
             assets = packages/'adopter_assets.json'
             argv += ['--local-package-folder',packages,
                      '--local-package-assets-sha256',hashlib.sha256(assets.read_bytes()).hexdigest()]
@@ -1278,37 +1615,11 @@ def preview_stage(name, data, root, env):
         programs = {row['path'][len(prefix):]: members[('File',row['id'])][0] for row in actual['files']
                     if row['path'].startswith(prefix) and row['path'].endswith('.exe')}
         verify_shipped_runtime_cohort(programs, data['arch'], require_runtime=True)
-    elif name == 'npm':
-        run([python,'-B',root/'scripts/npm_packages.py','--version',version,'--output',npm,
-            '--library',inputs['ipc'],'--addon',root/'openabstractions-flat/abstraction-identity/javascript/native/oa_ipc_node.node',
-            '--facade-library',appmodel/'abstraction_facade_appmodel.dll','--facade-addon',appmodel/'oa_appmodel_node.node',
-            '--dependency-cache',directories['dependency_cache'],'--platform','win32-x64'],native_env)
-    elif name == 'opencode-native':
-        plugin = preview_pin(npm/('openabstractions-opencode-'+version+'.tgz'))
-        run([python,'-B',root/'adopters/opencode/installer/build_installer.py','--phase','prepare-native',
-            '--app-builder',root/'installer/apps/build_app.py','--plugin',plugin['path'],'--plugin-sha256',plugin['sha256'],
-            '--plugin-bytes',str(plugin['bytes']),'--parser-tgz',inputs['parser'],'--package-set',npm,
-            '--dependency-cache',directories['dependency_cache'],'--out',oc,'--version',version,'--cl',inputs['cl']],native_env)
-    elif name == 'opencode-package':
-        prepared = json.loads((oc/'payload-receipt.json').read_bytes())['prepared_native']
-        argv = [python,'-B',root/'adopters/opencode/installer/build_installer.py','--phase','package',
-            '--app-builder',root/'installer/apps/build_app.py','--out',oc,'--version',version,'--cl',inputs['cl'],
-            '--wix',inputs['wix'],'--desktop',inputs['opencode_desktop']]
-        for key,option in (('host','installer-host'),('preflight','preflight')):
-            row = prepared[key]
-            argv += ['--'+option,row['path'],'--'+option+'-sha256',row['sha256'],'--'+option+'-bytes',str(row['bytes'])]
-        run(argv,native_env)
-        if data.get('local_packages'):
-            preview_catalog_packages(Path(data['local_packages']), oc, out/'catalog-packages', version)
     elif name == 'bundle':
-        catalog_maintenance = data.get('local_packages') is not None
-        if catalog_maintenance:
-            assembler.preview_catalog_document(out/'catalog-packages',version,built=True)
         bundle = out/'bundle';bundle.mkdir()
         pin = preview_pin(core/'abstraction-x64.msi')
         chain = {'version':version,'core':{'file':pin['path'],'sha256':pin['sha256'],'bytes':pin['bytes']},
                  'apps':[]}
-        # The OpenCode MSI remains owned by the independent Catalog package stage.
         for _,_,package,_ in assembler.chain_packages(chain):
             source = Path(package['file']); target = bundle/source.name
             actual = preview_pin(source)
@@ -1323,7 +1634,7 @@ def preview_stage(name, data, root, env):
             out=bundle,wix=inputs['wix'],actions_dll=actions/assembler.ACTIONS_NAME,
             actions_receipt=actions/'native-receipt.json',
             actions_receipt_sha256=preview_pin(actions/'native-receipt.json')['sha256'],
-            catalog_maintenance=catalog_maintenance),native_env)
+            catalog_maintenance=True),native_env)
         receipt = json.loads((bundle/'bundle-receipt.json').read_bytes())
         if receipt['bundle'].get('signed') is not False:raise ValueError('private bundle must remain unsigned')
     return 0
@@ -1336,10 +1647,15 @@ def main():
         epilog='Private Setup preview: build.py preview SPEC.json; use build.py preview --help for the exact pinned-input format.')
     ap.add_argument("--arch", choices=GOARCH, default="x64")
     ap.add_argument("--version", default="0.0.0")
+    ap.add_argument('--preview-core', action='store_true', help='compile the Panel for an unpublished preview core')
     ap.add_argument("--agent-release-channel", help="explicit signed helper release channel; requires --agent-release-version")
     ap.add_argument("--agent-release-version", help="explicit MAJOR.MINOR.PATCH.SEQUENCE; omission preserves legacy fresh Update")
     ap.add_argument('--installer-prior', action='append', nargs=3, default=[], metavar=('RECEIPT', 'SHA256', 'PRODUCT_CODE'),
                     help='qualified prior bundle receipt, its exact admitted hash and expected core ProductCode; producer data only')
+    ap.add_argument('--core-predecessor-msi', action='append', nargs=6, default=[],
+                    metavar=('FILE', 'RELEASE_ID', 'ASSET_ID', 'BYTES', 'SHA256', 'PRODUCT_CODE'),
+                    help='producer-only original published standalone ARM64 core MSI and its exact recorded identity')
+    ap.add_argument('--core-predecessor-signtool', type=Path, help='selected local signature verifier for standalone predecessors')
     ap.add_argument("--wix", default="wix")
     ap.add_argument("--ext", default="WixToolset.UI.wixext")
     ap.add_argument("--out", type=Path, required=True)
@@ -1367,7 +1683,6 @@ def main():
     for pair in a.src:
         sid, _, d = pair.partition("=")
         src[sid] = Path(d).resolve()
-    src = checkout_sources(src, a.arch, a.bin)
 
     program_proof = None
     if a.producer_receipt is not None or a.producer_receipt_sha256 is not None:
@@ -1385,12 +1700,32 @@ def main():
     if subprocess.run([sys.executable, str(HERE / "validate.py")]).returncode:
         return 1
 
-    a.out.mkdir(parents=True, exist_ok=True)
     try:
-        dropped = stage(src, a.out, a.arch, a.bin, a.agent_release_channel, a.agent_release_version, a.installer_prior, a.wix,
+        source = src.get('charter', HERE.parent)
+        predecessors, expected_programs = required_upgrade_predecessors(source, a.version, a.arch, preview=a.preview_core)
+        signtool = a.core_predecessor_signtool
+        if a.core_predecessor_msi and (signtool is None or not signtool.is_absolute()
+                                      or signtool.is_symlink() or signtool.is_junction() or not signtool.is_file()):
+            raise ValueError('an exact local signature verifier is required for standalone predecessors')
+        a.out.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='oa-core-predecessors-', dir=a.out) as folder:
+            history = installer_gateway_history(a.installer_prior, Path(folder), a.wix,
+                                                environment=os.environ, upgrade_predecessors=expected_programs,
+                                                standalone=a.core_predecessor_msi, source=source, signtool=signtool,
+                                                preview=a.preview_core, arch=a.arch,
+                                                routes=stable_predecessor_routes(a.version))
+        # A prebuilt Panel still needs its own source-produced history. Read
+        # back that data instead of letting staging write or replace it.
+        prebuilt_panel = prebuilt(a.bin, 'gobuild', 'tools/Abstraction Panel.exe')
+        if prebuilt_panel is not None:
+            preview_history_readback(prebuilt_panel, history, a.installer_prior)
+        panel_history = history if a.installer_prior and prebuilt_panel is None else None
+        dropped = stage(src, a.out, a.arch, a.bin, a.agent_release_channel, a.agent_release_version,
+                        installer_history=panel_history,
                         program_proof=program_proof,
-                        local_packages=(a.local_package_folder, a.local_package_assets_sha256) if a.local_package_folder else None)
-    except ValueError as error:
+                        local_packages=(a.local_package_folder, a.local_package_assets_sha256) if a.local_package_folder else None,
+                        preview_core=a.preview_core)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print("FAIL ", error)
         return 1
     for path in dropped:
@@ -1398,6 +1733,12 @@ def main():
             print(f"FAIL  {path} has no --src for its source, no --bin holding it, "
                   f"and no gate to leave it out")
             return 1
+    staged = sorted(p.relative_to(a.out / "payload").as_posix() for p in (a.out / "payload").rglob("*") if p.is_file())
+    try:
+        refuse_catalog_members(f"abstraction-{a.arch}.msi", staged)
+    except ValueError as error:
+        print("FAIL ", error)
+        return 1
     # A clean Windows has no Visual C++ runtime: every staged program,
     # library and engine bundle member carries the runtime DLLs it imports.
     missing = runtime_imports.problems(a.out / "payload")
@@ -1415,11 +1756,23 @@ def main():
     defs = {"Version": a.version}
     for v in dict.fromkeys(GATE.values()):
         defs[v] = "no" if v in off else "yes"
+    try:
+        refuse_long_staged_paths(a.out, msi)
+        defs['OaPackagePrograms'] = staged_package_programs(a.out / 'payload', dropped)
+    except (OSError, ValueError) as error:
+        print("FAIL ", error)
+        return 1
     cmd = [a.wix, "build", "-arch", a.arch, "-bindpath", str(a.out),
            *[x for k, v in defs.items() for x in ("-d", f"{k}={v}")],
            "-ext", a.ext, "-o", str(msi), str(HERE / "abstraction.wxs")]
     print(" ".join(cmd))
     if subprocess.run(cmd, cwd=a.out).returncode:
+        return 1
+
+    try:
+        read_core_package_programs(a.wix, msi, defs['OaPackagePrograms'], predecessors=predecessors)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print('FAIL ', error)
         return 1
 
     for path in dropped:

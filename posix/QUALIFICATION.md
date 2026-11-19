@@ -69,7 +69,11 @@ runtime with no store named.
 
 The local packager emits unsigned packages. The redist workflow can sign and
 notarize the macOS package and its program; it attaches a macOS asset only
-after those gates pass. Linux tarballs remain unsigned. Consult the selected
+after those gates pass. From 0.9.0 the release publishes `SHA256SUMS` with a
+detached OpenPGP `SHA256SUMS.asc` made in redist's `signing` environment
+(`research/ci76/redist-linux-signing.yml`); `install.sh --archive` checks the
+signature with its in-house verifier, refuses a bad one, then checks the
+tarball's hash. Consult the selected
 release for its actual signing and installation evidence.
 
 Signing needs material only the project owner can produce, and what he has to

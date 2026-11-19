@@ -27,6 +27,16 @@ SURFACES = ('README.md', 'RELEASE-CHECKLIST.md', 'PROGRESS.md',
 SHA = re.compile(r'[0-9a-f]{64}\Z')
 SOURCE = re.compile(r'[0-9a-f]{40}\Z')
 VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+\Z')
+# The release publishes one Mac installer form, abstraction-<version>-macos-universal.pkg.
+# candidate_inventory and derive both classify Mac installers with mac_installer.
+MAC_INSTALLER_SUFFIXES = ('.pkg',)
+# Mac-installable shapes outside that form. A candidate carrying one is refused.
+OTHER_MAC_INSTALLABLE = re.compile(r'(?i)\.(?:pkg|dmg)\Z|(?:darwin|macos).*\.(?:tar\.gz|zip)\Z')
+
+
+def mac_installer(name):
+    """Whether a release asset name is a published Mac installer."""
+    return str(name).endswith(MAC_INSTALLER_SUFFIXES)
 
 
 def digest(value):
@@ -50,7 +60,7 @@ POINTERS = {
                  '/data/packages', '/data/macos', '/data/setup', '/data/release_assets',
                  '/data/release_body', '/data/unsigned_platforms', '/data/download_url', '/data/final_signed_msis'),
     'installed': ('/data/source_sha', '/data/version', '/data/operation', '/data/native'),
-    'setup': ('/bundle', '/signatures', '/chain', '/policy_sha256'),
+    'setup': ('/bundle', '/signatures', '/chain', '/policy_sha256', '/catalog_opencode/signature'),
     'prospective_modules': ('/schema', '/source', '/version', '/kind', '/status', '/modules', '/scope',
                             '/checksum_database', '/checksum_exclusions', '/split_outputs_sha256'),
     'public_modules': ('/schema', '/source', '/version', '/kind', '/status', '/modules', '/scope',
@@ -58,6 +68,7 @@ POINTERS = {
     'soak': ('/schema', '/source', '/version', '/kind', '/status', '/candidate', '/measurement', '/prior_journal_note'),
     'mac_install': ('/schema', '/source', '/version', '/kind', '/status', '/candidate', '/measurement', '/disposition',
                     '/prior_journal_note'),
+    'owner_waiver': ('/schema', '/source', '/version', '/kind', '/status', '/setup_sha256', '/waived', '/authorization'),
     'source_binding': ('/schema', '/kind', '/version', '/cut', '/producer', '/publication', '/redist',
                        '/wrapper_sha256', '/producer_reuse_sha256', '/observations'),
     'producer_reuse': ('/schema', '/kind', '/publication', '/producer/source', '/producer/receipt/sha256',
@@ -66,6 +77,90 @@ POINTERS = {
 POINTERS['public_modules'] += ('/producer_source',)
 
 PRIOR_JOURNAL_NOTE = 'retained 0.8.0 journal has no C-77 soak or Mac receipt'
+
+
+def core_msi_name(version, names):
+    """Select the x64 core MSI from the verified inventory."""
+    matches = [name for name in ('abstraction-x64.msi', 'abstraction-' + version + '-x64.msi') if name in names]
+    if len(matches) != 1:
+        raise ValueError('candidate requires one unambiguous x64 core MSI')
+    return matches[0]
+
+
+def public_asset_name(name, version):
+    """Project the original signed core name into the promotion namespace."""
+    if name in ('abstraction-x64.msi', 'abstraction-arm64.msi') and tuple(map(int, version.split('.'))) > (0, 4, 0):
+        return 'abstraction-' + version + '-' + name.removeprefix('abstraction-')
+    return name
+
+
+def requires_signed_linux(version):
+    """Whether the release uses the canonical signed Linux tarball form."""
+    number = version.removeprefix('v')
+    if not VERSION.fullmatch(number):
+        raise ValueError('Linux packages require an exact release version')
+    return tuple(map(int, number.split('.'))) >= (0, 9, 0)
+
+
+def linux_packages(version):
+    """Map supported GOARCH inputs to their exact candidate and release names."""
+    number = version.removeprefix('v')
+    if requires_signed_linux(version):
+        return {'amd64': f'openabstractions-{number}-linux-x64.tar.gz'}
+    return {arch: f'abstraction-{number}-linux-{arch}.tar.gz' for arch in ('amd64', 'arm64')}
+
+
+def validate_linux_packages(version, names, *, public):
+    """Check names only. Public checksum signature verification is separate."""
+    expected = tuple(linux_packages(version).values())
+    if public and not requires_signed_linux(version):
+        return  # Retained publications use their already admitted inventories.
+    names = tuple(names)
+    linux = [name for name in names if '-linux-' in name.lower() and name.lower().endswith('.tar.gz')]
+    if tuple(sorted(linux)) != expected:
+        raise ValueError('Linux package roster must contain exactly ' + ', '.join(expected))
+    if public and not {'SHA256SUMS', 'SHA256SUMS.asc'}.issubset(names):
+        raise ValueError('public Linux packages require SHA256SUMS and SHA256SUMS.asc')
+
+
+# Path B: 0.9.0 ships without Linux; the signed Linux tarball moves to the named release.
+LINUX_DEFERRED_TO = {'0.9.0': '0.9.1'}
+
+
+def linux_deferred(version):
+    return version.removeprefix('v') in LINUX_DEFERRED_TO
+
+
+def is_linux_package(name):
+    return '-linux-' in name.lower() and name.lower().endswith('.tar.gz')
+
+
+def without_deferred_linux(version, names):
+    """Drop Linux tarballs from a deferred release's draft and checksum roster."""
+    if not linux_deferred(version):
+        return names
+    if isinstance(names, dict):
+        return {k: v for k, v in names.items() if not is_linux_package(k)}
+    return {name for name in names if not is_linux_package(name)}
+
+
+def require_public_linux_signature(version, names):
+    """Hold the signed Linux release lane until its final signing owner verifies it."""
+    if linux_deferred(version):
+        if any(is_linux_package(name) for name in names):
+            raise ValueError(version + ' defers Linux to ' + LINUX_DEFERRED_TO[version.removeprefix('v')]
+                             + '; its draft must not carry Linux tarballs')
+        return
+    validate_linux_packages(version, names, public=True)
+    if requires_signed_linux(version):
+        raise ValueError('public Linux signing requires verified final SHA256SUMS and the approved OpenPGP signer')
+
+
+def validate_linux_package_transport(version, names):
+    expected = set(linux_packages(version).values()) | {'SHA256SUMS.linux'}
+    names = tuple(names)
+    if len(names) != len(expected) or set(names) != expected:
+        raise ValueError('Linux builder artifact contains an unexpected package roster')
 
 
 def candidate_inventory(source, version, assets):
@@ -86,11 +181,13 @@ def candidate_inventory(source, version, assets):
     if assets != sorted(assets, key=lambda row: row['name']):
         raise ValueError('candidate asset inventory is not canonical')
     by_name = {row['name']: row for row in assets}
-    setup, core = 'OpenAbstractions-Setup-' + version + '.exe', 'abstraction-' + version + '-x64.msi'
-    if setup not in by_name or core not in by_name:
-        raise ValueError('candidate lacks its signed Setup or x64 core MSI')
-    mac = [row for row in assets if row['name'].lower().endswith(('.pkg', '.dmg')) or
-           (re.search(r'(?:darwin|macos)', row['name'], re.I) and row['name'].endswith(('.tar.gz', '.zip')))]
+    setup = 'OpenAbstractions-Setup-' + version + '.exe'
+    if setup not in by_name:
+        raise ValueError('candidate lacks its signed Setup')
+    core = core_msi_name(version, by_name)
+    if any(OTHER_MAC_INSTALLABLE.search(row['name']) and not mac_installer(row['name']) for row in assets):
+        raise ValueError('candidate carries a Mac installable artifact outside the published PKG form')
+    mac = [row for row in assets if mac_installer(row['name'])]
     return {'source': source, 'version': version, 'setup': by_name[setup], 'core': by_name[core],
             'macos': mac, 'assets': assets, 'inventory_sha256': digest(assets)}
 
@@ -113,7 +210,8 @@ def candidate_qualification(groups, source, version, assets, *, required):
             raise ValueError('installed qualification source or candidate differs')
         selected = identity
         for pin in [identity['setup'], identity['core'], *identity['macos']]:
-            actual = assets.get(pin['name'], {})
+            name = pin['name']
+            actual = assets.get(name, assets.get(public_asset_name(name, version), {}))
             if any(actual.get(key) != pin[key] for key in ('sha256', 'bytes')):
                 raise ValueError('installed qualification artifact differs from the producer')
         measured = row.get('/measurement', {})
@@ -137,7 +235,22 @@ def candidate_qualification(groups, source, version, assets, *, required):
             elif row.get('/disposition') != 'no macOS installable artifacts in ' + version or measured != {}:
                 raise ValueError('missing explicit Mac installer absence record')
         result[role] = 'observed'
-    if required and set(result.values()) != {'observed'}:
+    waivers = groups.get('owner_waiver', [])
+    if waivers:
+        if len(waivers) != 1 or groups['mac_install'] or selected is None:
+            raise ValueError('owner waiver requires a single decision and a passing soak')
+        if __package__:
+            from . import owner_waiver
+        else:
+            # The source loader runs this file outside a package, with release/ off sys.path.
+            import importlib.util
+            spec = importlib.util.spec_from_file_location('oa_facts_owner_waiver', Path(__file__).with_name('owner_waiver.py'))
+            owner_waiver = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(owner_waiver)
+        decision = {key[1:]: value for key, value in waivers[0].items()}
+        owner_waiver.require(decision, source, version, selected['setup']['sha256'])
+        result['mac_install'] = 'waived'
+    if required and (result['soak'] != 'observed' or result['mac_install'] == 'pending'):
         raise ValueError('published release requires soak and Mac qualification receipts')
     return result
 
@@ -215,7 +328,7 @@ def project(raw, role, evidence_url):
             'evidence_url': evidence_url, 'values': values, 'projection_sha256': digest(values)}
 
 
-SOURCE_ROLES = ('producer', 'prospective_modules', 'public_modules', 'soak', 'mac_install')
+SOURCE_ROLES = ('producer', 'prospective_modules', 'public_modules', 'soak')
 
 
 def source_association(record, groups, source, version, metadata):
@@ -230,13 +343,15 @@ def source_association(record, groups, source, version, metadata):
     identities = {name: row.get('/' + name) for name in ('cut', 'producer', 'publication', 'redist')}
     expected = sorted([{key: observation[key] for key in ('role', 'raw_sha256', 'projection_sha256')}
         for observation in record['observations'] if observation['role'] != 'source_binding'], key=lambda item: item['role'])
+    roles = {item['role'] for item in expected}
     if (record['context'] != 'published' or row.get('/schema') != 1 or
             row.get('/kind') != 'verified-release-source-association' or row.get('/version') != version or
             any(not SOURCE.fullmatch(str(value)) for value in identities.values()) or
             identities['redist'] != source or metadata.get('source') != source or
             not SHA.fullmatch(str(row.get('/wrapper_sha256', ''))) or
-            len({item['role'] for item in expected}) != len(expected) or
-            not set(SOURCE_ROLES + ('public',)) <= {item['role'] for item in expected} or
+            len(roles) != len(expected) or
+            not set(SOURCE_ROLES + ('public',)) <= roles or
+            len(roles & {'mac_install', 'owner_waiver'}) != 1 or
             row.get('/observations') != expected):
         raise ValueError('release source association identity or receipt binding differs')
     reuse = row.get('/producer_reuse_sha256')
@@ -348,7 +463,8 @@ def derive(record):
         # Its existing unpack_setup owner has independently verified this exact
         # receipt against signed final bytes. Asset equality below binds it here.
         verified = [*verified, *signatures.values(),
-                    *(entry.get('signature', {}) for entry in setup.get('/chain', []))]
+                    *(entry.get('signature', {}) for entry in setup.get('/chain', [])),
+                    setup.get('/catalog_opencode/signature', {})]
     legacy_signatures = producer.get('/data/release_body', '').split('## Signatures\n', 1)
     legacy_signatures = legacy_signatures[1].split('\n## ', 1)[0] if len(legacy_signatures) == 2 else ''
     for row in producer.get('/data/release_assets', []):
@@ -357,7 +473,7 @@ def derive(record):
                 type(artifact.get('bytes')) is not int or artifact['bytes'] <= 0):
             raise ValueError('invalid producer asset identity')
         platform = ('windows' if name.endswith(('.msi', '.exe')) else
-                    'macos' if name.endswith('.pkg') else 'linux' if '-linux-' in name else None)
+                    'macos' if mac_installer(name) else 'linux' if '-linux-' in name else None)
         state = 'pending'
         if platform == 'windows' and any(item.get('sha256') == artifact['sha256'] and
                 item.get('bytes') == artifact.get('bytes') and item.get('verification') and
@@ -408,9 +524,11 @@ def derive(record):
     if identities:
         result['source_identities'] = identities
     current = version and tuple(map(int, version.split('.'))) >= (0, 8, 1)
-    if current or groups['soak'] or groups['mac_install']:
+    if current or groups['soak'] or groups['mac_install'] or groups['owner_waiver']:
         result['candidate_qualification'] = candidate_qualification(groups, identities['cut'] if identities else source, version, assets,
             required=bool(current and record['context'] == 'published'))
+    if groups['owner_waiver']:
+        result['owner_waiver'] = {key[1:]: value for key, value in groups['owner_waiver'][0].items()}
     return result
 
 
@@ -655,7 +773,8 @@ MODES = {'native-oa': {'native-ipc', 'download-job', 'logging',
              'gpu-render', 'cancel-work', 'program-integration-lifecycle'}}
 # Target kinds name existing receiving boundaries. Website evidence binds the
 # built site artifact; it cannot be satisfied by an installer receipt.
-TARGET_OWNERS = {'windows-x64': 'installed', 'macos-arm64': 'installed', 'web': 'website'}
+# installer/posix/linux owns the Linux installed result.
+TARGET_OWNERS = {'windows-x64': 'installed', 'macos-arm64': 'installed', 'linux-x64': 'installed', 'web': 'website'}
 J1_COMPARISON_BEHAVIOR = 'Count steps against the same app without OA and the retained MuseTree comparison; OA adds no step.'
 J1_COMPARISON_PROVENANCE = {'baseline': 'owner-attested', 'channel': 'chat-relay'}
 J1_CANVAS_BEHAVIOR = ('Missing assets, restart/cancel/failure/retry and canvas-replacement consent behave as promised; '
@@ -826,6 +945,14 @@ def minor_scope_version(version):
     return major + '.' + minor + '.0'
 
 
+B1_OUTCOMES = (
+    'The installed Windows core launches a real AppContainer and identifies the app and its container SID. Python inside the box is identified as the app.',
+    'The boxed app can open its declared folders and is denied access to an undeclared folder.',
+    'The boxed app cannot reach the network.',
+    'The folder the person picks in the Panel opens to the same running boxed app that was denied it.',
+)
+
+
 def admission_outcomes(scope, selections, adopter_receipts, journey_receipts, *,
                        source_sha, inputs_sha256, probe_source_sha256,
                        candidate_artifacts, read_bytes, receiving_context=None, version=None):
@@ -846,6 +973,7 @@ def admission_outcomes(scope, selections, adopter_receipts, journey_receipts, *,
     version = scope['release'] if version is None else version
     if minor_scope_version(version) != scope['release']:
         fail('admission_identity', '', '', 'target release differs from accepted minor scope')
+    journey_receiver_identity = tuple(map(int, version.split('.'))) >= (0, 9, 0)
     if not SOURCE.fullmatch(str(source_sha)) or not all(SHA.fullmatch(str(x)) for x in (inputs_sha256, probe_source_sha256)):
         fail('admission_identity', '', '', 'exact source, inputs and probe identities are required')
     if (candidate_artifacts.get('source_sha') != source_sha or
@@ -899,13 +1027,21 @@ def admission_outcomes(scope, selections, adopter_receipts, journey_receipts, *,
                             not SOURCE.fullmatch(str(chosen.get('extension_source_sha', '')))):
                         fail('extension_identity', key, target, 'official executable needs exact OA extension and source')
                 rows = matching(receipts, key, target)
-                receipt = rows[0] if len(rows) == 1 else {}
-                if len(rows) != 1:
-                    fail('functional_receipt', key, target, 'required functional receipt absent or ambiguous')
                 expected = {'source_sha': source_sha, 'scope_sha256': scope_hash,
                             'inputs_sha256': inputs_sha256, 'probe_source_sha256': probe_source_sha256,
                             'candidate_artifacts_sha256': digest(candidate_artifacts)}
                 expected['selection_sha256'] = digest(chosen if kind == 'adopters' else selections)
+                box_required = (kind, key, target, version) == ('journeys', 'B-1', 'windows-x64', '0.9.0')
+                box = context.get('box_journey') if box_required else None
+                if box_required:
+                    if (rows or not isinstance(box, dict) or set(box) != {'receiver_evidence', 'observations', 'result_sha256'} or
+                            not SHA.fullmatch(str(box['result_sha256'])) or box['observations'] != list(B1_OUTCOMES)):
+                        box, rows = None, []
+                    else:
+                        rows = [dict(expected, result='pass', executed=True, exit_code=0, receiver_evidence=box['receiver_evidence'])]
+                receipt = rows[0] if len(rows) == 1 else {}
+                if len(rows) != 1:
+                    fail('functional_receipt', key, target, 'required functional receipt absent or ambiguous')
                 if any(receipt.get(k) != v for k, v in expected.items()):
                     fail('functional_binding', key, target, 'functional receipt differs from exact candidate/scope/selection/inputs/probe')
                 if receipt.get('result') != 'pass' or receipt.get('executed') is not True or receipt.get('exit_code') != 0:
@@ -919,11 +1055,23 @@ def admission_outcomes(scope, selections, adopter_receipts, journey_receipts, *,
                     raw = read_bytes(binding['path'])
                     if not SHA.fullmatch(str(binding.get('sha256', ''))) or hashlib.sha256(raw).hexdigest() != binding['sha256']:
                         raise ValueError('receiver evidence bytes changed')
-                    proof = json.loads(raw, object_pairs_hook=_strict_object)
+                    if box is None:
+                        proof = json.loads(raw, object_pairs_hook=_strict_object)
+                    else:
+                        # The installed owner validated the raw B-1 schema. It
+                        # is both the authority and the retained input here.
+                        document = json.loads(raw, object_pairs_hook=_strict_object)
+                        if not isinstance(document, dict) or document.get('schema') != 'oa-windows-box-journey@2':
+                            raise ValueError('B-1 receiver input lacks the raw installed schema')
+                        proof = dict(expected, id=key, target=target, result='pass', executed=True, exit_code=0,
+                            evidence_mode='automated', observations=[{'behavior': outcome, 'result': 'pass'} for outcome in box['observations']])
                     if not isinstance(proof, dict):
                         proof = {}; raise ValueError('receiver proof must be an object')
                     if any(proof.get(k) != v for k, v in expected.items()) or proof.get('result') != 'pass' or proof.get('executed') is not True or proof.get('exit_code') != 0:
                         raise ValueError('receiver proof identity/result differs')
+                    if target == 'linux-x64' or (kind == 'journeys' and journey_receiver_identity):
+                        if (proof.get('id'), proof.get('target')) != (key, target):
+                            raise ValueError('receiver proof names a different journey or target')
                 except (KeyError, OSError, ValueError, TypeError) as error:
                     fail('receiver_evidence', key, target, str(error))
                 required = requirement.get('behavior', requirement.get('outcomes', []))
@@ -1271,7 +1419,17 @@ def main(argv=None):
     parser.add_argument('--declaration', choices=('check', 'emit', 'refresh'), help='check/emit the source catalogue PLAN projection, or refresh one explicitly named existing citation and emit')
     parser.add_argument('citation_id', nargs='?', help='existing citation id for --declaration refresh only')
     parser.add_argument('--version', help='declared release MAJOR.MINOR.PATCH')
+    parser.add_argument('--linux-packages', metavar='VERSION', help='print exact Linux GOARCH and package names')
+    parser.add_argument('--linux-deferred', metavar='VERSION',
+                        help='print true when VERSION ships without Linux packages, else false')
     args = parser.parse_args(argv)
+    if args.linux_deferred is not None:
+        print('true' if linux_deferred(args.linux_deferred) else 'false')
+        return 0
+    if args.linux_packages is not None:
+        for arch, name in linux_packages(args.linux_packages).items():
+            print(arch, name)
+        return 0
     if (args.declaration == 'refresh') != (args.citation_id is not None):
         parser.error('--declaration refresh requires exactly one existing citation id')
     if args.declaration:

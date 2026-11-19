@@ -157,56 +157,14 @@ different source and artifact assumptions and remains separate.
 
 ## For maintainers cutting a release
 
-### First app producers and immutable app inputs
-
-An explicit `app_producer_only=comfyui` candidate measures the first
-app/source pair with an empty Setup catalog. It also needs the reviewed
-exact `comfyui_producer_adopter_commit`. OpenCode installs through its official
-installer and has no app producer. The existing public source checkouts,
-Windows wheel/addon jobs, pinned inputs and clean-path pair inspector remain
-required. This mode skips installer/platform/draft jobs and enables no Setup
-selection. Its immutable `oa-app-APP-ATTEMPT` artifact retains measured
-`app.json`, the original `producer.json`, `pair-receipt.json`, `inputs.json`
-and both complete ZIPs. Artifact ID/digest is observed after upload.
-
-After reviewing those real outputs, a later consumer source may pin the earlier
-producer as an immutable dependency in the workflow's literal `APP_PRODUCERS`
-object. Each app entry requires `candidate_source`, `run_id`, `artifact_id`,
-`artifact_digest`, `inputs_sha256` and `derivation`. Keep `{}` until actual
-reviewed identities exist. The same-run builder remains strict without such a
-declaration. A producer JSON or local pair cannot authenticate a predecessor.
-
-The consumer checks repository/manual workflow/source, newest successful app
-job/attempt, exact artifact ID/digest/expiry and fixed streamed file roster.
-It reinspects the original pair, preserves its actual older full corresponding
-source and original producer receipt, and writes a separate current consumer
-receipt. The app was built at producer P; current consumer C's source mirrors
-and package pins remain current C. No bytes are relabeled or rebuilt.
-
-All functional source commits must match. The only charter diff exceptions are
-`monitor/internal/setup/adopter_assets.json`,
-`docs/results/focused/shared-javascript-capabilities-windows.json` and
-`docs/results/MATRIX.txt`, mapped by `split.manifest`. `derivation` binds these
-three SHA-256 values, `record_input_digest`, `record_digest` and
-`generator_receipt_sha256`, plus the existing website `coverage.html` and
-`languages.html` output digests. Website outputs are declaration evidence,
-never charter diff exceptions. The actual canonical recorder/generator receipt
-and their input/output binding must be reviewed with C before publication;
-record checksums alone do not prove source authenticity. Every other charter
-path and app source change refuses and requires a fresh genuine producer.
-
-Producer dispatch, source publication and final release promotion each need
-exact owner authorization. Producer-only success proves no installed behavior
-or final consumer release.
-
 Run `candidate.yml` from the reviewed `release/X.Y.Z` branch with
 `version=vX.Y.Z`. It builds from the published versions in `tools.tsv`, records
 the selected module graph and tag commits, and runs packaging, installer,
 reproducibility and signing checks. Its `verified-release-N` artifact contains
 the checked packages, checksums, release notes and exact source/run metadata.
 Its `setup-bundle-N` artifact contains the signed
-`OpenAbstractions-Setup-X.Y.Z.exe`, any application MSIs it offers, its
-`bundle-receipt.json` and `SHA256SUMS.setup`.
+`OpenAbstractions-Setup-X.Y.Z.exe`, its `bundle-receipt.json` and
+`SHA256SUMS.setup`.
 Artifacts are retained for 30 days. No release tag is created at this stage.
 
 Windows release outputs require the public certificate policy in

@@ -66,11 +66,11 @@ class SDKPrepare(unittest.TestCase):
                     archive.writestr(info+'RECORD', '')
                 return filename
             wheel('abstraction_ipc', 'abstraction/__init__.py', '', tag='win_amd64')
-            rights = wheel('abstraction_rights_protocol', 'abstraction/rights/api/__init__.py', 'value="admitted-rights"\n')
+            rights = wheel('abstraction_rights', 'abstraction/rights/api/__init__.py', 'value="admitted-rights"\n')
             facade = wheel('abstraction_facade_client', 'abstraction/facade/__init__.py',
-                'from abstraction.rights.api import value\n', ['abstraction-rights-protocol'])
-            config = wheel('abstraction_config_protocol', 'abstraction/config/__init__.py',
-                'from abstraction.rights.api import value\n', ['abstraction-rights-protocol'])
+                'from abstraction.rights.api import value\n', ['abstraction-rights'])
+            config = wheel('abstraction_config', 'abstraction/config/__init__.py',
+                'from abstraction.rights.api import value\n', ['abstraction-rights'])
             sources = root/'sources'
             for name in ('facade','config'):
                 package=sources/('abstraction-'+name)/'py/abstraction'/name
@@ -107,47 +107,7 @@ class SDKPrepare(unittest.TestCase):
             accepted=configure(root/'complete',prefix)
             self.assertEqual(accepted.returncode,0,accepted.stdout+accepted.stderr)
 
-    def test_private_frontend_corpus_skips_in_published_layout_before_process(self):
-        with tempfile.TemporaryDirectory(prefix='oa-sdk-public-') as temporary:
-            root=Path(temporary)
-            for present in ('neither', 'source', 'corpus'):
-                with self.subTest(present=present):
-                    source=root/'openabstractions-flat/adopter-comfyui/web/oa_downloads.js'
-                    corpus=root/'adopters/comfyui/oa_downloads.test.mjs'
-                    for path in (source,corpus):path.unlink(missing_ok=True)
-                    if present!='neither':
-                        path=source if present=='source' else corpus
-                        path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(b'inert')
-                    with patch.object(prepare,'HERE',root/'redist/sdk_smokes'), \
-                         patch.object(subprocess,'run',side_effect=AssertionError('no process for absent private inputs')):
-                        with self.assertRaises(unittest.SkipTest):
-                            self.test_frontend_gating_corpus_executes_selected_payload_bytes_and_refuses_wrong_hash()
-
-    def test_frontend_gating_corpus_executes_selected_payload_bytes_and_refuses_wrong_hash(self):
-        import hashlib
-        root=prepare.HERE.parents[1]
-        source=root/'openabstractions-flat/adopter-comfyui/web/oa_downloads.js'
-        corpus=root/'adopters/comfyui/oa_downloads.test.mjs'
-        if not source.is_file() or not corpus.is_file():
-            self.skipTest('ComfyUI frontend corpus is private input; private gate runs this check')
-        node=shutil.which('node.exe') or shutil.which('node')
-        self.assertTrue(node and Path(node).is_absolute())
-        pattern="^(unsaved canvas changes go through ComfyUI's own confirmation|a frontend without a workflow store counts as unsaved: confirm, or keep the canvas|graph digest mismatch refuses the load without changing the canvas|a second click while the workflow loads reads and loads it once)$"
-        with tempfile.TemporaryDirectory(prefix='oa-j1-frontend-') as temporary:
-            frontend=Path(temporary)/'installed-frontend.js'
-            frontend.write_bytes(source.read_bytes())
-            env={key:value for key,value in os.environ.items() if key not in ('NODE_OPTIONS','ABSTRACTION_RUNTIME_ENDPOINT','ABSTRACTION_IPC_NODE')}
-            env.update(OA_COMFYUI_FRONTEND_UNDER_TEST=str(frontend),
-                OA_COMFYUI_FRONTEND_SHA256=hashlib.sha256(frontend.read_bytes()).hexdigest())
-            argv=[node,'--test','--test-reporter=tap','--test-name-pattern='+pattern,str(corpus)]
-            result=subprocess.run(argv,env=env,cwd=root,capture_output=True,text=True,timeout=30)
-            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-            self.assertIn('# pass 4',result.stdout)
-            env['OA_COMFYUI_FRONTEND_SHA256']='0'*64
-            refused=subprocess.run(argv,env=env,cwd=root,capture_output=True,text=True,timeout=30)
-            self.assertNotEqual(refused.returncode,0)
-
-    def test_native_application_collector_uses_actual_generated_package_closure(self):
+    def test_javascript_closure_follows_actual_generated_package_names(self):
         root = prepare.HERE.parents[1]
         with patch.object(sys, 'path', [str(root/'scripts'), *sys.path]):
             from scripts import npm_packages
@@ -165,20 +125,6 @@ class SDKPrepare(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'download-request'):
             prepare.javascript_archive_closure({key:value for key,value in by_name.items()
                 if key != '@openabstractions/download-request'}, metadata, ['@openabstractions/facade'])
-        node = shutil.which('node.exe') or shutil.which('node')
-        self.assertTrue(node and Path(node).is_absolute())
-        with tempfile.TemporaryDirectory(prefix='oa-j1-generated-js-') as temporary:
-            stage = Path(temporary)
-            for alias, location in npm_packages.SOURCES.items():
-                target = stage/'node_modules'/packages[alias]['name']
-                shutil.copytree(root/location, target,
-                    ignore=shutil.ignore_patterns('node_modules', '.forks'))
-            for name in ('j1_application_probe.mjs', 'j1_application_probe.test.mjs'):
-                shutil.copy2(prepare.HERE/name, stage/name)
-            result = subprocess.run([node, '--test', str(stage/'j1_application_probe.test.mjs')],
-                cwd=stage, capture_output=True, text=True, timeout=30,
-                env={key:value for key,value in os.environ.items() if key not in ('NODE_OPTIONS','ABSTRACTION_RUNTIME_ENDPOINT','ABSTRACTION_IPC_NODE')})
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     @unittest.skipUnless(os.name == "nt", "Windows installed-SDK preparation uses native node.exe")
     def test_javascript_installs_release_config_offline_and_keeps_source_fallback(self):

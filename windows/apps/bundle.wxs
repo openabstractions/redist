@@ -1,44 +1,27 @@
 <!--
   "OpenAbstractions Setup": one WiX Burn bundle that installs the core
-  OpenAbstractions package and offers the showcase applications' own
-  installers as one extra, optional step (VISION 2026-10-06). Built by
-  installer/apps/build_bundle.py, which names the applications; this file
-  names none.
-
-  Selected read-only application preflights precede the core MSI. The core
-  then precedes ShowcaseApplications, the package
-  group build_bundle.py writes into apps.wxs: an optional official host EXE
-  followed by its application MSI (installer/apps/build_app.py), outside the
-  bundle's own container and installed only when its checkbox
-  (InstallApp_<id>) is ticked. Each selected application has a vital rollback
-  boundary and vital packages: failure remains visible while the completed
-  core stays installed. An official host keeps its own removal ownership;
-  removing the integration removes its OA payload and registrations.
-  The core comes first because each application
-  MSI finds the Panel the core package records and refuses to install without
-  it.
+  OpenAbstractions package. Built by installer/apps/build_bundle.py. Each
+  app ships its own installer, which this bundle never chains.
 
   build_bundle.py checks every package against its SHA-256 and size pin
   before the build and checks the built bundle's own manifest against the
   same bytes after it. Burn refuses at install time a package whose size or
   SHA-512 differs from what it recorded at build, and reports a result per
-  package. Each application MSI then starts the OpenAbstractions Panel, where
-  the person confirms its registration; the bundle grants nothing.
+  package.
 
   The theme is the WiX standard bootstrapper's HyperlinkTheme, read out of
   WixToolset.Bal.wixext 5.0.2, with its Options page's folder controls
-  replaced by one checkbox per application (build_bundle.py).
+  removed (build_bundle.py).
 
   The bundle installs the core package per-machine, with one administrator
   prompt, like a redistributable (owner, 2026-10-06). ForcePerMachine makes
-  WiX pass ALLUSERS=1 to the dual-purpose core MSI. The application MSIs stay per-user and prefer the machine-wide Panel the core
-  package records in HKLM.
+  WiX pass ALLUSERS=1 to the dual-purpose core MSI.
 
-  Preprocessor variables: Version, CoreMsi, ThemeFile, LocalizationFile (the
-  theme's strings in Setup's own words), SuppressOptionsUI (yes
-  when no application is offered), BundleIcon and BundleLogo (OA's mark:
-  the Panel's icon and its 64-pixel image, from build_bundle.brand_sources).
-  apps.wxs is compiled beside this file.
+  Preprocessor variables: Version, CoreMsi, UpgradeRollbackArguments (the
+  rollback command with the core's compiled program property), ThemeFile, LocalizationFile (the
+  theme's strings in Setup's own words), SuppressOptionsUI, BundleIcon and
+  BundleLogo (OA's mark: the Panel's icon and its 64-pixel image, from
+  build_bundle.brand_sources).
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal"
@@ -48,9 +31,8 @@
 <?endif?>
   <!-- The person sees one Apps entry, the core "OpenAbstractions" (owner,
        2026-10-31). With modify and remove both disabled, Burn registers the
-       bundle as a system component: hidden from Apps, still registered for
-       related-bundle upgrades and its package cache. Running Setup again
-       changes or removes the applications. -->
+       bundle as a system component when registration is retained. The
+       machine MSI owns maintenance independently of that registration. -->
   <Bundle Name="OpenAbstractions Setup"
           Manufacturer="OpenAbstractions"
           Version="$(var.Version)"
@@ -86,31 +68,25 @@
          the person's later uncheck remains the value Finish observes. -->
     <Variable Name="OaOpenCheckbox" Type="numeric" Value="1" />
     <Variable Name="OAUpgradeChain" Type="string" Value="" />
+    <Variable Name="OaPictureUpgradeNotice" Type="numeric" Value="0" />
+    <Variable Name="OaCoreInstalled" Type="numeric" Value="0" />
     <util:ProductSearch UpgradeCode="CEEF6550-5E44-4E83-8E18-A855C9D941CA" Result="state" Variable="OACorePrior" />
 
-    <!-- Cache="remove": Burn caches the core only while it installs or changes
-         it. The bundle itself is per-user (its applications are), so a run that
-         finds the per-machine core already present plans no elevation; the
-         default "keep" still caches a present package, into the per-machine
-         package cache, and fails with access denied (preview-1031d,
-         2026-10-31). Windows Installer keeps its own copy of the installed
-         core for repair and removal.
-         Permanent="yes" Visible="yes": a per-user bundle registers no
-         dependency on a per-machine package, so removing an earlier bundle
-         during an upgrade uninstalled the core nothing else held
-         (preview-1031f, 2026-10-31). Like a redistributable, the core stays
-         when a bundle goes and keeps its own entry in Apps, where the person
-         removes it. -->
+    <!-- Cache="remove": Burn caches the core only while installing or
+         changing it. The earlier per-user bundle hit access denied caching
+         an already-present machine package (preview-1031d, 2026-10-31).
+         Windows Installer keeps its own copy for repair and removal.
+         Permanent="yes" Visible="yes": the core survives removal of a
+         related bundle and keeps its own entry in Apps (preview-1031f,
+         2026-10-31). -->
     <Chain>
-      <PackageGroupRef Id="SelectedApplicationPreflights" />
       <ExePackage Id="BeginCoreUpgrade" SourceFile="$(var.UpgradeBinary)" PerMachine="yes" Vital="no" Cache="remove" DetectCondition="false"
                   InstallCondition="OACorePrior = 5 AND WixBundleAction = 6"
                   InstallArguments="service begin-upgrade --machine --installed --chain [OAUpgradeChain]"
-                  UninstallArguments="service start --machine" />
+                  UninstallArguments="$(var.UpgradeRollbackArguments)" />
       <MsiPackage Id="OpenAbstractions" SourceFile="$(var.CoreMsi)" Vital="yes" ForcePerMachine="yes" Cache="remove" Permanent="yes" Visible="yes" EnableFeatureSelection="$(var.CoreFeatureSelection)">
         <MsiProperty Name="OAUPGRADECHAIN" Value="[OAUpgradeChain]" />
       </MsiPackage>
-      <PackageGroupRef Id="ShowcaseApplications" />
     </Chain>
   </Bundle>
 </Wix>

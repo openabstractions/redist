@@ -37,9 +37,8 @@ There is no ARM64 engine pin: the ARM64 package keeps `modelhostd` but gates
 the x64 bundle, receipt and its MIT/BoringSSL notices out. Building a package stages bytes only;
 it does not install or start the engine or any model.
 
-The optional x64 `PyTorchImage` feature installs `pytorchd.exe` alone; an
-x64 build from this checkout with no `--bin` adds the `lemonadeimage` and
-`pytorchimage` sources itself, each a provider-only feature. The PyTorch runtime inputs never enter the core MSI (coordinator,
+`pytorchd.exe` installs from its own engine installer (`engines/`), and the
+core MSI carries no catalog engine. The PyTorch runtime inputs never enter the core MSI (coordinator,
 2026-11-01: engines are separate components, and the 1.7 GB ZIP would bring
 the core near the 2 GB MSI and cabinet limits). They are their own release
 component: `pytorch-2.11.0-rocm7.13.0-cpython3.12.10-gfx1151-inputs.zip` and

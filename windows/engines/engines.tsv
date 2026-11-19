@@ -1,0 +1,26 @@
+> The catalog engines that install from their own installer (engine.wxs,
+> build_engine.py). The core installer carries none of them
+> (installer/catalog_components.json).
+>
+> id		the engine's Setup choice id (monitor/internal/setup catalog.go)
+> title		the name in Apps and in the Panel's sentence that offers it
+>		(monitor/internal/setup feature.go engineFeatureTitle)
+> file		the package file name before -<version>.msi
+> program	the provider program the package installs in the core's tools folder
+> source	the sources.tsv id of the program's module
+> package	the Go package inside that module
+> declaration	the declaration file under installer/declarations, or "-"
+> unlock	yes when the program gives the engine folders back on removal
+>		(`<program> engine unlock`)
+> upgrade	the package's UpgradeCode; every version of one engine upgrades the one before
+> download	the release page of the provider repository that publishes the package
+>		(decisions/RULING-2026-11-28-engine-installers.md); the Panel's "Get
+>		engine" opens it (mcp-gateway/product engine_installers_generated.go)
+> min_core	the oldest OpenAbstractions the package installs on; it refuses an older
+>		core or none. The package's own version is its provider module's version.
+> offers	the engine's model offers (models.json, ruling AG) inside its source module, or "-";
+>		the package places the file outside its executable folder (rulings AI and AK)
+
+id	title	file	program	source	package	declaration	unlock	upgrade	download	min_core	offers
+lemonade	Lemonade Image	OpenAbstractions-Lemonade	lemonaded.exe	lemonadeimage	go/cmd/lemonaded	lemonade-image.json	yes	5A80CB68-BB80-4696-8825-4904CDF9F384	https://github.com/openabstractions/abstraction-provider-lemonade/releases/latest	0.9.0	go/server/models.json
+pytorch	Diffusers Image	OpenAbstractions-PyTorch	pytorchd.exe	pytorchimage	go/cmd/pytorchd	-	no	53F20088-975F-4F6E-8ACA-33AD0DDB853D	https://github.com/openabstractions/abstraction-provider-pytorch/releases/latest	0.9.0	go/torch/models.json

@@ -1,0 +1,321 @@
+name: App installer signing
+run-name: sign ${{ inputs.repository }} v${{ inputs.version }} run ${{ inputs.run }}
+
+# Owner policy 2026-12-02: app and engine installers are built unsigned in their
+# own repositories and signed here, after checks on the exact repository,
+# workflow, commit and owner run (scripts/app_signing.py, app-signing.tsv).
+# The signing environment needs the owner's approval for each run.
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: Producer repository, owner/name, listed in app-signing.tsv
+        required: true
+        type: string
+      run:
+        description: Successful unsigned producer run ID
+        required: true
+        type: string
+      artifact:
+        description: Unsigned artifact ID from that run
+        required: true
+        type: string
+      digest:
+        description: SHA-256 of the unsigned artifact ZIP
+        required: true
+        type: string
+      version:
+        description: Installer version, X.Y.Z
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-signing-${{ inputs.repository }}-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  admit:
+    if: github.repository == 'openabstractions/redist' && github.ref == 'refs/heads/main' && github.actor == 'ReinisLusis' && github.triggering_actor == 'ReinisLusis'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      admission: ${{ steps.admit.outputs.admission }}
+      source: ${{ steps.admit.outputs.source }}
+      kind: ${{ steps.admit.outputs.kind }}
+      engine: ${{ steps.admit.outputs.engine }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Admit the exact repository, workflow, commit and owner run
+        id: admit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ inputs.repository }}
+          RUN: ${{ inputs.run }}
+          ARTIFACT: ${{ inputs.artifact }}
+          DIGEST: ${{ inputs.digest }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          python3 scripts/app_signing.py admit --repository "$REPOSITORY" --run "$RUN" --artifact "$ARTIFACT" \
+            --digest "$DIGEST" --version "$VERSION" --redist-sha "$GITHUB_SHA" --github-output "$GITHUB_OUTPUT"
+
+  sign:
+    needs: admit
+    if: needs.admit.result == 'success'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    environment: signing
+    env:
+      OA_CERTUM_SIGNING_ONLY: '1'
+      GOWORK: 'off'
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      staged: ${{ steps.bind.outputs.staged }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - if: needs.admit.outputs.kind == 'engine'
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ needs.admit.outputs.source }}
+          path: app-source
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.12'
+      - if: needs.admit.outputs.kind == 'engine'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: '1.26.5'
+          cache: false
+      - name: Receive the admitted unsigned build
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ADMISSION: ${{ needs.admit.outputs.admission }}
+          REPOSITORY: ${{ inputs.repository }}
+          ARTIFACT: ${{ inputs.artifact }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          printf '%s' "$ADMISSION" > "$RUNNER_TEMP/admission.json"
+          python scripts/app_signing.py receive --repository "$REPOSITORY" --artifact "$ARTIFACT" \
+            --digest "$DIGEST" --out "$RUNNER_TEMP/unsigned"
+      - name: Pinned WiX and signature tools
+        shell: bash
+        run: |
+          python windows/wix_packages.py --dest "$RUNNER_TEMP/wix-packages" --env "$GITHUB_ENV"
+          python windows/windows_signing.py prepare-tools --root "$RUNNER_TEMP/signing-tools" --github-env "$GITHUB_ENV"
+      - name: Select pinned WiX
+        if: needs.admit.outputs.kind == 'engine'
+        shell: bash
+        run: |
+          dotnet tool install --global wix --version "$WIX_VERSION" --configfile "$WIX_NUGET_CONFIG"
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+      - name: Download pinned SimplySign Desktop installer
+        shell: pwsh
+        run: |
+          $policy = Get-Content windows/certum_simplysign.json -Raw | ConvertFrom-Json
+          Invoke-WebRequest -Uri $policy.installer.url -OutFile "$env:RUNNER_TEMP/simplysign.msi"
+      - name: Connect exact reviewed signing identity
+        shell: pwsh
+        env:
+          CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
+          CERTUM_OTP_URI: ${{ secrets.CERTUM_OTP_URI }}
+        run: >-
+          ./windows/certum_simplysign.ps1 -Mode Connect
+          -InstallerPath "$env:RUNNER_TEMP/simplysign.msi"
+          -SessionPath "$env:RUNNER_TEMP/signing-session.json"
+      - name: Rebuild the same commit, sign program and MSI, read both back
+        if: needs.admit.outputs.kind == 'engine'
+        shell: bash
+        env:
+          ENGINE: ${{ needs.admit.outputs.engine }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          source_id=$(python -c "import sys;sys.path.insert(0,'windows/engines');import build_engine;print(build_engine.engines()[sys.argv[1]]['source'])" "$ENGINE")
+          python windows/engines/release_engine.py build --engine "$ENGINE" --version "$VERSION" \
+            --out "$RUNNER_TEMP/signed" --sign certum --signtool "$SIGNTOOL" --src "$source_id=$GITHUB_WORKSPACE/app-source"
+          python windows/engines/release_engine.py verify --out "$RUNNER_TEMP/signed" --signtool "$SIGNTOOL"
+      - name: Sign exactly the adopter's planned files and read each back
+        if: needs.admit.outputs.kind == 'adopter'
+        shell: bash
+        run: |
+          python scripts/app_signing.py sign-files --admission "$RUNNER_TEMP/admission.json"             --unsigned "$RUNNER_TEMP/unsigned" --signed "$RUNNER_TEMP/signed-files" --signtool "$SIGNTOOL"
+      - name: Disconnect owned signing session
+        if: always()
+        shell: pwsh
+        run: >-
+          ./windows/certum_simplysign.ps1 -Mode Disconnect
+          -SessionPath "$env:RUNNER_TEMP/signing-session.json"
+      - name: Bind the signed release to the admitted unsigned build
+        id: bind
+        shell: bash
+        env:
+          REPOSITORY: ${{ inputs.repository }}
+          VERSION: ${{ inputs.version }}
+          KIND: ${{ needs.admit.outputs.kind }}
+        run: |
+          echo "name=app-signed-${REPOSITORY#*/}-$VERSION-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          mkdir -p signed-release
+          if [ "$KIND" = adopter ]; then
+            cp -r "$RUNNER_TEMP"/signed-files/. signed-release/
+            staged=$(python -c "import json,sys;print('true' if 'package' in json.load(open(sys.argv[1])) else 'false')" "$RUNNER_TEMP/unsigned/sign-plan.json")
+            echo "staged=$staged" >> "$GITHUB_OUTPUT"
+            if [ "$staged" = true ]; then echo "name=inner-signed-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"; fi
+            exit 0
+          fi
+          echo "staged=false" >> "$GITHUB_OUTPUT"
+          python scripts/app_signing.py seal --admission "$RUNNER_TEMP/admission.json" \
+            --unsigned "$RUNNER_TEMP/unsigned" --signed "$RUNNER_TEMP/signed"
+          mkdir -p signed-release
+          cp "$RUNNER_TEMP"/signed/release/* signed-release/
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: ${{ steps.bind.outputs.name }}
+          path: signed-release/
+          if-no-files-found: error
+          retention-days: ${{ steps.bind.outputs.staged == 'true' && 1 || 30 }}
+
+  # An adopter's plan with a package stage: the signed inner files are packaged from
+  # the admitted commit here, with no signing secret, and the MSI is signed after.
+  package:
+    needs: [admit, sign]
+    if: needs.sign.outputs.staged == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ needs.admit.outputs.source }}
+          path: app-source
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: inner-signed-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/inner-signed
+      - name: Receive the admitted unsigned build and pinned WiX
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ inputs.repository }}
+          ARTIFACT: ${{ inputs.artifact }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          python scripts/app_signing.py receive --repository "$REPOSITORY" --artifact "$ARTIFACT" \
+            --digest "$DIGEST" --out "$RUNNER_TEMP/unsigned"
+          python windows/wix_packages.py --dest "$RUNNER_TEMP/wix-packages" --env "$GITHUB_ENV"
+      - name: Select pinned WiX
+        shell: bash
+        run: |
+          dotnet tool install --global wix --version "$WIX_VERSION" --configfile "$WIX_NUGET_CONFIG"
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+      - name: Package the signed inner files from the admitted commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          adopter=$(python -c "import json,sys;print(json.load(open(sys.argv[1]))['package']['adopter'])" "$RUNNER_TEMP/unsigned/sign-plan.json")
+          produce=app-source/.installer/produce.py
+          python "$produce" package --adopter "$adopter" --source app-source --tools . --version "$VERSION" \
+            --unsigned "$RUNNER_TEMP/unsigned" --signed "$RUNNER_TEMP/inner-signed" \
+            --out packaged
+          cp "$RUNNER_TEMP/inner-signed/app-signing.json" packaged/inner-signing.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: packaged-unsigned-${{ github.run_attempt }}
+          path: packaged/
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-outer:
+    needs: [admit, package]
+    if: needs.package.result == 'success'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    environment: signing
+    env:
+      OA_CERTUM_SIGNING_ONLY: '1'
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: packaged-unsigned-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/packaged
+      - name: Signature tools and pinned SimplySign Desktop installer
+        shell: pwsh
+        run: |
+          python windows/windows_signing.py prepare-tools --root "$env:RUNNER_TEMP/signing-tools" --github-env $env:GITHUB_ENV
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $policy = Get-Content windows/certum_simplysign.json -Raw | ConvertFrom-Json
+          Invoke-WebRequest -Uri $policy.installer.url -OutFile "$env:RUNNER_TEMP/simplysign.msi"
+      - name: Connect exact reviewed signing identity
+        shell: pwsh
+        env:
+          CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
+          CERTUM_OTP_URI: ${{ secrets.CERTUM_OTP_URI }}
+        run: >-
+          ./windows/certum_simplysign.ps1 -Mode Connect
+          -InstallerPath "$env:RUNNER_TEMP/simplysign.msi"
+          -SessionPath "$env:RUNNER_TEMP/signing-session.json"
+      - name: Sign exactly the packaged MSI and read it back
+        shell: bash
+        env:
+          ADMISSION: ${{ needs.admit.outputs.admission }}
+        run: |
+          printf '%s' "$ADMISSION" > "$RUNNER_TEMP/admission.json"
+          python scripts/app_signing.py sign-files --admission "$RUNNER_TEMP/admission.json" \
+            --unsigned "$RUNNER_TEMP/packaged" --signed signed-release --signtool "$SIGNTOOL"
+          cp "$RUNNER_TEMP/packaged/inner-signing.json" signed-release/
+      - name: Disconnect owned signing session
+        if: always()
+        shell: pwsh
+        run: >-
+          ./windows/certum_simplysign.ps1 -Mode Disconnect
+          -SessionPath "$env:RUNNER_TEMP/signing-session.json"
+      - name: Name the signed release
+        id: name
+        shell: bash
+        env:
+          REPOSITORY: ${{ inputs.repository }}
+          VERSION: ${{ inputs.version }}
+        run: echo "name=app-signed-${REPOSITORY#*/}-$VERSION-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: signed-release/
+          if-no-files-found: error
+          retention-days: 30

@@ -10,43 +10,48 @@ such as a ComfyUI custom node. adopters/<app>/extension.json describes it:
    "payload": "node",                     its source folder, beside the file
    "generated": ["application-manifest.json"],
                                           files it writes in that folder at
-                                          run time, removed on uninstall
+                                          run time; Finish never copies them
    "host": {"name": "ComfyUI Desktop",
             "config": "ComfyUI/config.json",
                                           relative to the roaming AppData
             "key": "basePath",            top-level JSON string: its folder
             "subfolder": "custom_nodes",  the folder receiving the extension
             "download": "https://..."},   its maker's download page
-   "python_setup": {"venv": ".venv",      optional: a venv in the host's folder
-                    "script": "setup.py"},
-                                          and a payload script install runs
-                                          with that venv's pythonw.exe -I -B
    "generated_folders": ["helper"],       optional: folders it fills at run
-                                          time, emptied and removed on
-                                          uninstall
+                                          time; Finish never copies them
    "include": [{"from": "abstraction-identity/py/abstraction/ipc",
                 "to": "oa_client/abstraction/ipc"}],
                                           optional: repository folders of
                                           OA's own code the payload carries,
                                           from the explicit include root to a
                                           payload folder
-   "programs": ["comfyui-connector.exe"]}
+   "programs": ["comfyui-connector.exe"],
                                           optional: programs the build
                                           supplies (--program FILE), placed
                                           at the top of the extension folder
+   "install_finish": "comfyui-connector.exe"}
+                                          optional: one supplied program
+                                          runs install-finish after commit
+                                          when a person runs the MSI directly
 
-The setup script runs once the files are in place, as the installing
-account, and its outcome is ignored: a host whose venv does not exist yet
-installs all the same, and the extension does the same work when it first
-runs. It is how an extension gives its host's Python program a copy of its
-own interpreter (adopters/comfyui/node/oa_interpreter.py).
+An extension whose application lists its installations declares that list
+in discovery@1 (its record under the account's application data and the
+fields of each installation). The package then finds the application by
+itself when the configuration file names no folder: hostfolder.c takes the
+first ready, local installation, inside setup-host@1's install_base when that
+folder holds the subfolder (host_records).
+
+The MSI installs only into the package's own fixed folder,
+%LOCALAPPDATA%/Programs/OpenAbstractions/extensions/<id>/<folder>, and
+emits no RemoveFile row. The declared install_finish program places the
+extension in the host after commit (ruling 2026-12-02 comfy-msi-own-folder).
+python_setup and register_application are retired and refused.
 
 The payload is every file under the payload folder and each included folder
 except Python bytecode, tests (test_*.py, *.test.mjs) and dot files. A
 native library (.dll, .so, .dylib, .pyd) in either is refused: an extension
 loads the one its host's OpenAbstractions runtime installed. payload.wxs,
-written to --out, lists them, and the Python bytecode folder beside each Python package, which
-uninstall removes with the files. The custom action hostfolder.c is compiled
+written to --out, lists them. The custom action hostfolder.c is compiled
 with cl from a Visual Studio x64 developer environment unless --action-dll
 names an already built one. The upgrade code is derived from the extension
 id, in a namespace of its own, so every version of one extension upgrades the
@@ -102,8 +107,9 @@ APP_ID, DEVICE_NAME, MEMBER_SEGMENT, MSI_VERSION = (
     _app_owner.APP_ID, _app_owner.DEVICE_NAME, _app_owner.MEMBER_SEGMENT, _app_owner.MSI_VERSION)
 
 WXS = "http://wixtoolset.org/schemas/v4/wxs"
+COMFY_PACKAGE = 'LocalAppDataFolder/Programs/OpenAbstractions/extensions/comfyui/comfyui-openabstractions'
 FIELDS = {"id", "title", "folder", "payload", "generated", "host"}
-OPTIONAL_FIELDS = {"python_setup", "generated_folders", "include", "register_application", "prepared_files", "programs", "discovery@1", "package@1", "retained-archive@1", "setup-host@1", "legacy@1"}
+OPTIONAL_FIELDS = {"python_setup", "generated_folders", "include", "register_application", "prepared_files", "programs", "install_finish", "discovery@1", "package@1", "retained-archive@1", "setup-host@1", "legacy@1"}
 PROGRAM = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.exe\Z")
 INCLUDE_FIELDS = {"from", "to"}
 NATIVE_LIBRARY = re.compile(r".*\.(?:dll|so|dylib|pyd)(?:\.[0-9]+)*\Z", re.IGNORECASE)
@@ -271,6 +277,58 @@ def _validate_setup_host(extension: dict) -> None:
         _host_path_list(host["process_folders"], "host process folders", "", one_segment=True)
 
 
+RECORD_ROOTS = {"RoamingAppData": "[AppDataFolder]", "LocalAppData": "[LocalAppDataFolder]"}
+RECORD_POINTER = re.compile(r"/([A-Za-z_][A-Za-z0-9_]{0,63})\Z")
+NO_HOST_RECORDS = {"HostRecords": "none", "HostRecordPath": "none", "HostRecordStatus": "none",
+                   "HostRecordReady": "none", "HostRecordSource": "none", "HostRecordRemote": "none",
+                   "HostRecordAddress": "none", "HostInstallBase": "none"}
+
+
+def host_records(extension: dict) -> dict:
+    """The package values that name the host's own list of its installations
+    (discovery@1) for hostfolder.c, which reads it when the host's
+    configuration file names no folder: the list's path under the account's
+    application data, each installation's folder, state and source fields,
+    and the folder inside an installation that holds the host subfolder
+    (setup-host@1 install_base). An extension without discovery@1 gets
+    NO_HOST_RECORDS. Only a top-level array of records with one-segment
+    fields is read; any other declared shape is refused."""
+    discovery = extension.get("discovery@1")
+    if discovery is None:
+        return dict(NO_HOST_RECORDS)
+
+    def field(pointer: object, what: str) -> str:
+        match = RECORD_POINTER.match(pointer) if isinstance(pointer, str) else None
+        if match is None:
+            raise ValueError(f"discovery@1 {what} must name one top-level field")
+        return match.group(1)
+
+    root = RECORD_ROOTS.get(discovery.get("root"))
+    if root is None:
+        raise ValueError("discovery@1 root must be RoamingAppData or LocalAppData")
+    if discovery.get("entries") != "":
+        raise ValueError("discovery@1 must list its installations at the top of the record")
+    record = discovery.get("record")
+    path = PureWindowsPath(record) if isinstance(record, str) else None
+    if path is None or path.is_absolute() or path.drive or not path.parts or \
+            any(not MEMBER_SEGMENT.match(part) or DEVICE_NAME.match(part) for part in path.parts):
+        raise ValueError("discovery@1 record is not a plain relative path")
+    status, cloud = discovery.get("status"), discovery.get("cloud")
+    if not isinstance(status, dict) or not isinstance(cloud, dict):
+        raise ValueError("discovery@1 needs its status and cloud fields")
+    values = {"HostRecords": root + str(path), "HostRecordPath": field(discovery.get("install_path"), "install_path"),
+              "HostRecordStatus": field(status.get("pointer"), "status pointer"),
+              "HostRecordReady": plain_text(status.get("installed"), "discovery@1 installed value"),
+              "HostRecordSource": field(cloud.get("pointer"), "cloud pointer"),
+              "HostRecordRemote": plain_text(cloud.get("equals"), "discovery@1 cloud value"),
+              "HostRecordAddress": field(discovery.get("remote_address"), "remote_address"),
+              "HostInstallBase": "none"}
+    setup_host = extension.get("setup-host@1")
+    if isinstance(setup_host, dict) and setup_host.get("install_base"):
+        values["HostInstallBase"] = plain_name(setup_host["install_base"], "host install base")
+    return values
+
+
 def parse_extension(raw: str) -> dict:
     """Parse the extension, checking any versioned package or retained archive declaration."""
     extension = json.loads(raw)
@@ -350,6 +408,9 @@ def read_extension(path: Path) -> dict:
         if not isinstance(name, str) or not PROGRAM.match(name):
             raise ValueError(f"the program {name!r} is not a plain .exe name")
         plain_name(name, "a program")
+    finish = extension.setdefault("install_finish", None)
+    if finish is not None and (not isinstance(finish, str) or finish not in programs or register):
+        raise ValueError("install_finish requires one declared program and exclusive ownership of registration")
     include = extension.setdefault("include", [])
     if not isinstance(include, list):
         raise ValueError("include is not a list of folders")
@@ -477,17 +538,16 @@ def check_prepared_payload(extension, inventory):
             raise ValueError('required prepared payload is missing or differs: '+name)
 
 
-def payload_fragment(root: Path, files: list[Path], generated: list[str], generated_folders=(), sources=None) -> str:
+def payload_fragment(root: Path, files: list[Path], sources=None) -> str:
     """payload.wxs: the ExtensionFiles component group under ExtensionFolder.
-    Each folder's first file component also removes, on uninstall, the
-    folder's Python bytecode folder and, at the top, the generated files and
-    every file in each generated folder, then the folder."""
+    Every file is its own component's key path. Uninstall removes those files
+    and each payload folder once it is empty; the package has no RemoveFile
+    row (ruling 2026-12-02 comfy-msi-own-folder, question 73 item 4)."""
     ET.register_namespace("", WXS)
     wix = ET.Element(f"{{{WXS}}}Wix")
     fragment = ET.SubElement(wix, f"{{{WXS}}}Fragment")
     folders = {PureWindowsPath(): "ExtensionFolder"}
     parents = {PureWindowsPath(): ET.SubElement(fragment, f"{{{WXS}}}DirectoryRef", {"Id": "ExtensionFolder"})}
-    caches = {}
 
     def folder(relative: PureWindowsPath) -> str:
         if relative not in folders:
@@ -497,18 +557,8 @@ def payload_fragment(root: Path, files: list[Path], generated: list[str], genera
                                               {"Id": folders[relative], "Name": relative.name})
         return folders[relative]
 
-    generated_ids = {}
-    for name in generated_folders:
-        if any(relative.parts[0] == name for relative in files if len(relative.parts) > 1):
-            raise ValueError(f"the generated folder {name} holds payload files")
-        generated_ids[name] = f"ExtGeneratedDir{len(generated_ids)}"
-        ET.SubElement(parents[PureWindowsPath()], f"{{{WXS}}}Directory", {"Id": generated_ids[name], "Name": name})
     for relative in files:
-        parent = PureWindowsPath(*relative.parts[:-1])
-        folder(parent)
-        if relative.suffix == ".py" and parent not in caches:
-            caches[parent] = f"ExtCache{len(caches)}"
-            ET.SubElement(parents[parent], f"{{{WXS}}}Directory", {"Id": caches[parent], "Name": "__pycache__"})
+        folder(PureWindowsPath(*relative.parts[:-1]))
     group = ET.SubElement(fragment, f"{{{WXS}}}ComponentGroup", {"Id": "ExtensionFiles"})
     cleaned = set()
     for index, relative in enumerate(files):
@@ -520,22 +570,17 @@ def payload_fragment(root: Path, files: list[Path], generated: list[str], genera
         if parent in cleaned:
             continue
         cleaned.add(parent)
-        if parent in caches:
-            ET.SubElement(component, f"{{{WXS}}}RemoveFile", {"Id": f"ExtCacheFiles{index}", "Directory": caches[parent],
-                                                              "Name": "*", "On": "uninstall"})
-            ET.SubElement(component, f"{{{WXS}}}RemoveFolder", {"Id": f"ExtCache{index}", "Directory": caches[parent],
-                                                                "On": "uninstall"})
-        if not parent.parts:
-            for number, name in enumerate(generated):
-                ET.SubElement(component, f"{{{WXS}}}RemoveFile", {"Id": f"ExtGenerated{number}", "Name": name,
-                                                                  "On": "uninstall"})
-            for number, directory in enumerate(generated_ids.values()):
-                ET.SubElement(component, f"{{{WXS}}}RemoveFile", {"Id": f"ExtGeneratedFiles{number}",
-                                                                  "Directory": directory, "Name": "*",
-                                                                  "On": "uninstall"})
-                ET.SubElement(component, f"{{{WXS}}}RemoveFolder", {"Id": f"ExtGeneratedFolder{number}",
-                                                                    "Directory": directory, "On": "uninstall"})
         ET.SubElement(component, f"{{{WXS}}}RemoveFolder", {"Id": f"ExtFolder{index}", "On": "uninstall"})
+    # A folder that holds only folders has no file component of its own. The
+    # first top-level component removes it too, so uninstall leaves no empty
+    # folder anywhere in the extension's tree, the extension's own included.
+    components = list(group)
+    holder = next((c for c in components if c.get("Directory") == "ExtensionFolder"), components[0] if components else None)
+    for number, relative in enumerate(sorted((r for r in folders if r not in cleaned), key=lambda r: (-len(r.parts), str(r)))):
+        if holder is None:
+            raise ValueError("the extension payload has no file")
+        ET.SubElement(holder, f"{{{WXS}}}RemoveFolder", {"Id": f"ExtTreeFolder{number}", "Directory": folders[relative],
+                                                        "On": "uninstall"})
     ET.indent(wix)
     return ET.tostring(wix, encoding="unicode") + "\n"
 
@@ -621,17 +666,30 @@ def main(argv: list[str] | None = None) -> int:
     out = args.out.resolve()
     try:
         extension = read_extension(args.extension.resolve())
+        fixed_comfy = extension['id'] == 'comfyui'
+        if fixed_comfy and extension['folder'] != PurePosixPath(COMFY_PACKAGE).name:
+            raise ValueError('ComfyUI requires the fixed package folder and native Finish')
+        # The package writes only its own fixed folder; the extension's own
+        # install-finish places it in the host (ruling 2026-12-02).
+        if extension['python_setup'] is not None or extension['register_application']:
+            raise ValueError('python_setup and register_application are retired; the extension places itself with install-finish')
         if (args.action_sha256 is not None or args.action_bytes is not None) and args.action_dll is None:
             raise ValueError('native action integrity pins require --action-dll')
         plain_text(args.publisher, "--publisher")
         host = extension["host"]
         config = "[AppDataFolder]" + str(PureWindowsPath(host["config"]))
+        records = host_records(extension)
         if args.test_host_config is not None:
             config = plain_text(str(args.test_host_config.resolve()), "--test-host-config")
+            # A test package reads only the throwaway configuration it names.
+            records = dict(NO_HOST_RECORDS)
         files = payload_files(extension["payload"])
         included = include_files(extension["include"], files, args.include_root if args.include_root is not None else ROOT)
         included.update(program_files(extension["programs"], args.program, files, included, args.test_without_programs))
         files = files + sorted(included)
+        finish_file = "none"
+        if extension["install_finish"] and not (args.test_without_programs or args.test_without_openabstractions):
+            finish_file = f"ExtFile{files.index(PurePosixPath(extension['install_finish']))}"
         inventory = {relative.as_posix(): file_pin(included.get(relative, extension['payload']/relative)) for relative in files}
         check_prepared_payload(extension, inventory)
         descriptor_pin = file_pin(args.extension)
@@ -641,12 +699,8 @@ def main(argv: list[str] | None = None) -> int:
                             authority='Received provenance only; validated by the release producer before invocation')
             if args.action_dll is None or args.action_sha256 is None or args.action_bytes is None:
                 raise ValueError('received release inputs require an explicit final action DLL and size/hash pins')
-        setup = extension["python_setup"]
-        if setup is not None and PurePosixPath(setup["script"]) not in files:
-            raise ValueError(f"the python_setup script {setup['script']} is not a payload file at its top")
         out.mkdir(parents=True, exist_ok=True)
-        (out / "payload.wxs").write_text(payload_fragment(extension["payload"], files, extension["generated"],
-                                                          extension["generated_folders"], included),
+        (out / "payload.wxs").write_text(payload_fragment(extension["payload"], files, included),
                                          encoding="utf-8", newline="\n")
         action_sources=native_action_sources()
         action = args.action_dll.resolve() if args.action_dll else build_action(out, args.cl)
@@ -654,8 +708,6 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"{action} is not a file")
         if args.action_dll is not None and (args.action_dll.is_symlink() or args.action_dll.is_junction()):
             raise ValueError('native action input must not be linked')
-        if extension['register_application'] and (args.test_without_openabstractions or args.action_dll is None or args.action_sha256 is None or args.action_bytes is None):
-            raise ValueError('application registration requires OpenAbstractions and an explicitly pinned validating native action')
         action_pin = file_pin(action)
         if (args.action_sha256 is None) != (args.action_bytes is None):
             raise ValueError('native action size and hash must be supplied together')
@@ -668,24 +720,28 @@ def main(argv: list[str] | None = None) -> int:
     folder = extension["folder"]
     missing_host = (f"{title} needs {host['name']}, which was not found on this account; install it from "
                     f"{host['download']}, start it once, then run this installer again.")
-    taken = (f"{host['subfolder']} already holds a {folder} folder this installer did not place; "
-             f"remove it, then run this installer again.")
     msi = out / f"{extension['id']}-{args.version}.msi"
+    sys.path.insert(0, str(HERE.parent))
+    from wix_paths import refuse_long_staged_paths  # noqa: PLC0415
+    try:
+        refuse_long_staged_paths(out, msi)
+    except ValueError as error:
+        print("FAIL ", error)
+        return 1
+    # ComfyUI can move to another host during an upgrade. Keep predecessor
+    # removal in the transaction so failure restores its files and host record.
+    upgrade_schedule = "afterInstallInitialize" if extension["id"] == "comfyui" else "afterInstallValidate"
     command = [args.wix, "build", "-arch", "x64",
                "-d", f"ExtensionId={extension['id']}", "-d", f"Title={title}", "-d", f"Publisher={args.publisher}",
                "-d", f"Version={args.version}", "-d", f"UpgradeCode={upgrade_code(extension['id'])}",
+               "-d", f"MajorUpgradeSchedule={upgrade_schedule}",
                "-d", f"Folder={folder}", "-d", f"HostConfig={config}", "-d", f"HostKey={host['key']}",
                "-d", f"HostSubfolder={host['subfolder']}", "-d", f"MissingHost={missing_host}",
-               "-d", f"TakenFolder={taken}", "-d", f"HostFolderDll={action}",
+               "-d", f"HostFolderDll={action}",
+               *[part for name, value in records.items() for part in ("-d", f"{name}={value}")],
                "-d", f"RequireOpenAbstractions={'no' if args.test_without_openabstractions else 'yes'}",
-               "-d", f"PythonSetup={'no' if setup is None else 'yes'}",
-               "-d", f"RegisterApplication={'yes' if extension['register_application'] else 'no'}",
-               "-d", f"SetupReturn={'check' if extension['register_application'] else 'ignore'}",
-               # The venv lies in the host's folder, one above the subfolder HostFolder names.
-               "-d", "SetupProgram=" + ("none" if setup is None else
-                                        str(PureWindowsPath("..", setup["venv"], "Scripts", "pythonw.exe"))),
-               "-d", "SetupScript=" + ("none" if setup is None else setup["script"]),
-               "-o", str(msi), str(HERE / "extension.wxs"), str(out / "payload.wxs")]
+               "-d", f"InstallFinishFile={finish_file}"]
+    command += ["-o", str(msi), str(HERE / "extension.wxs"), str(out / "payload.wxs")]
     print(" ".join(command))
     if subprocess.run(command, cwd=out).returncode:
         return 1
@@ -701,6 +757,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError('extension source changed during packaging')
     app = {'id':extension['id'],'title':title,'file':str(msi),**file_pin(msi)}
     (out/'bundle-app.json').write_text(json.dumps(app,indent=2),encoding='utf-8')
+    package = f"LocalAppDataFolder/Programs/OpenAbstractions/extensions/{extension['id']}/{folder}"
     receipt = {'schema':1,'id':extension['id'],'version':args.version,'platform':'windows/amd64',
         'status':'Unsigned extension container; source/signature/runtime qualification pending',
         'descriptor':descriptor_pin,'payload':inventory,
@@ -710,15 +767,11 @@ def main(argv: list[str] | None = None) -> int:
         # Expectations from the same ordered fragment, measured source bytes.
         # The release receiver independently checks the compiled MSI tables.
         'expected_payload':{'schema':1,'msi':dict(file_pin(msi),name=msi.name),
-            # Static declared MSI tree; the native action's live HostFolder
-            # resolution remains a separate installed receiving boundary.
             'files':[dict(inventory[relative.as_posix()],id=f'ExtFile{index}',
-                          path=f"LocalAppDataFolder/OpenAbstractions-extension-unset/{extension['folder']}/{relative.as_posix()}")
+                          path=f"{package}/{relative.as_posix()}")
                      for index,relative in enumerate(files)],
             'binaries':[dict(action_pin,id='HostFolderAction')],'icons':[],
-            **({'registration':{'schema':1,'application':extension['id'],
-                 'setup_command':'"[HostFolder]'+str(PureWindowsPath('..',setup['venv'],'Scripts','pythonw.exe'))+'" -I -B "[ExtensionFolder]'+setup['script']+'"'}}
-               if extension['register_application'] else {})},
+            **({'install_finish': finish_file} if finish_file != 'none' else {})},
         'received_input_receipt':received,'msi':dict(file_pin(msi),path=str(msi)),
         'bundle_app_sha256':file_pin(out/'bundle-app.json')['sha256'],
         'test_build':bool(args.test_host_config or args.test_without_openabstractions or args.test_without_programs)}

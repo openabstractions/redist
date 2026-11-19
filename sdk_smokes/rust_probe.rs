@@ -1,4 +1,4 @@
-use abstraction_facade_config::ConfigMachine;
+use abstraction_facade_config::{wire::ConfigEditor as _, ConfigMachine};
 use abstraction_facade_native::{self as native, Scope};
 use std::{env, time::{Duration, Instant}};
 

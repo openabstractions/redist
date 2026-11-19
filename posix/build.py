@@ -4,6 +4,7 @@ import io
 import os
 import plistlib
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -47,7 +48,8 @@ CHOICE_TEXT = {
     "mcpgateway": "openabstractions-mcp, a local stdio MCP server an assistant starts by its "
                    "absolute path. It holds nothing by being installed.",
 }
-FEATURES_FILE = ".local/share/abstraction/FEATURES"
+LEGACY_LINUX_SHARE = ".local/share/abstraction/"
+LINUX_SHARE = ".local/share/openabstractions/"
 
 
 def rows(name):
@@ -73,24 +75,51 @@ def nearest_license():
     return HERE / "LICENSE"
 
 
-def payload(platform):
-    out = []
+def release_fact_policy():
+    owner = HERE.parent / "scripts/release_facts.py"
+    if not owner.is_file():
+        owner = HERE.parents[1] / "release/facts.py"
+    return runpy.run_path(str(owner))
+
+
+def payload_rows(platform, canonical_linux):
     for plat, feature, path, kind, source, frm, mode in rows("payload.tsv"):
-        if plat not in ("both", platform):
+        if plat not in ("both", platform) and not (canonical_linux and plat == "linux-current"):
             continue
+        if canonical_linux and path.startswith(LEGACY_LINUX_SHARE):
+            path = LINUX_SHARE + path.removeprefix(LEGACY_LINUX_SHARE)
+        yield feature, path, kind, source, frm, mode
+
+
+def payload(platform, canonical_linux=False):
+    out = []
+    for feature, path, kind, source, frm, mode in payload_rows(platform, canonical_linux):
         if kind not in KINDS:
             sys.exit(f"FAIL  {path} has kind {kind}, which is not one of {sorted(KINDS)}")
         if feature not in FEATURES:
             sys.exit(f"FAIL  {path} claims feature {feature}, which is not one of {sorted(FEATURES)}")
         out.append((path, kind, source, frm, int(mode, 8)))
+    # The core package carries no catalog app or engine (owner 2026-11-28).
+    # The roster sits beside the Windows packager: this checkout's installer/
+    # or the published windows/.
+    for folder in (HERE.parent, HERE.parent / "windows"):
+        if (folder / "catalog_components.py").is_file():
+            sys.path.insert(0, str(folder))
+            from catalog_components import catalog_members
+            found = catalog_members([row[0] for row in out])
+            if found:
+                sys.exit(f"FAIL  the {platform} package carries catalog components, which install from "
+                         f"their own installers: {', '.join(found)}")
+            break
+    else:
+        sys.exit("FAIL  catalog_components.py is missing beside the Windows packager")
     return out
 
 
-def feature_of(platform):
+def feature_of(platform, canonical_linux=False):
     """Which selectable part of the package installs each file."""
     return {path: feature
-            for plat, feature, path, *_ in rows("payload.tsv")
-            if plat in ("both", platform)}
+            for feature, path, *_ in payload_rows(platform, canonical_linux)}
 
 
 def pinned(src, want):
@@ -189,6 +218,20 @@ def swiftbuild(srcfile, dst, goarch, native_source_root=None, native_source_rost
                     str(srcfile), "-o", str(dst)], check=True)
 
 
+def bin_asset(prebuilt, path, frm):
+    """A copied asset in --bin, under its source name or its installed name.
+
+    The Linux Panel icons share one installed name across their sizes, so
+    --bin holds them under their source names (mark-48.png and so on).
+    """
+    if prebuilt is None:
+        return None
+    for name in (Path(frm).name, Path(path).name):
+        if (prebuilt / name).is_file():
+            return prebuilt / name
+    return None
+
+
 def stage(items, src, root, goos, goarch, programs=True, prebuilt=None, license=None, native_sources=(None, None, None)):
     files = []
     for path, kind, source, frm, mode in items:
@@ -215,8 +258,8 @@ def stage(items, src, root, goos, goarch, programs=True, prebuilt=None, license=
         elif kind == "copy":
             # Native icon containers include PNG signatures with CRLF bytes.
             # A copied source asset must retain its exact bytes.
-            asset = prebuilt / Path(path).name if prebuilt is not None else None
-            if source != "posix" and asset is not None and asset.is_file():
+            asset = bin_asset(prebuilt, path, frm)
+            if source != "posix" and asset is not None:
                 shutil.copyfile(asset, dst)
             else:
                 base = HERE if source == "posix" else src[source]
@@ -249,7 +292,7 @@ def lipo(thin, root, items):
                         *[str(t / path) for t in thin]], check=True)
 
 
-def write_features(root, files, owner):
+def write_features(root, files, owner, canonical_linux):
     """The Linux tarball's record of which feature puts each file there.
 
     install.sh reads it to install the features the person chose. It is a
@@ -259,7 +302,8 @@ def write_features(root, files, owner):
     """
     lines = ["default %s %s\n" % (f, "on" if FEATURES[f] else "off") for f in FEATURES]
     lines += ["file %s %s\n" % (owner[path], path) for path, _ in sorted(files)]
-    with io.open(root / FEATURES_FILE, "w", encoding="utf-8", newline="\n") as fh:
+    share = LINUX_SHARE if canonical_linux else LEGACY_LINUX_SHARE
+    with io.open(root / share / "FEATURES", "w", encoding="utf-8", newline="\n") as fh:
         fh.write("".join(lines))
 
 
@@ -344,14 +388,14 @@ def sign_program(target, identity, keychain, identifier):
     if not identity or identity == "-":
         raise ValueError("program signing requires a Developer ID Application identity")
     options = ["--keychain", str(keychain)] if keychain else []
-    subprocess.run(["codesign", "--force", "--timestamp", "--options", "runtime",
+    subprocess.run(["codesign", "--force", "--timestamp", "--options", "runtime,library",
                     "--identifier", identifier, *options, "--sign", identity, str(target)], check=True)
     subprocess.run(["codesign", "--verify", "--strict", "--verbose=2", str(target)], check=True)
     details = subprocess.run(["codesign", "-dv", "--verbose=4", str(target)],
                              capture_output=True, text=True, check=True).stderr
-    if ("Timestamp=" not in details or not re.search(r"CodeDirectory .*\(.*runtime", details) or
+    if ("Timestamp=" not in details or not hardened_flags(details) or
             "Authority=Developer ID Application:" not in details):
-        raise RuntimeError(str(target) + " lacks Developer ID, a secure timestamp, or hardened runtime")
+        raise RuntimeError(str(target) + " lacks Developer ID, a secure timestamp, or hardened runtime and library validation")
     if not re.search(r"^Identifier=" + re.escape(identifier) + r"$", details, re.MULTILINE):
         raise RuntimeError(str(target) + " has an unexpected signing identifier")
 
@@ -385,9 +429,17 @@ def sign_panel_app(root, identity, keychain=None):
     return signature.relative_to(root).as_posix()
 
 
+def hardened_flags(details):
+    """Whether codesign -dv shows hardened runtime and library validation, the
+    Program-proof requirement of ruling 2026-12-06 (ID-M6)."""
+    flags = re.search(r"^CodeDirectory .*flags=0x[0-9a-f]+\(([^)]*)\)", details, re.MULTILINE)
+    return bool(flags) and {"runtime", "library-validation"} <= set(flags.group(1).split(","))
+
+
 def sign_development_code(target, identifier):
     """Seal owned development code without publisher trust or runtime exceptions."""
-    subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", identifier, str(target)], check=True)
+    subprocess.run(["codesign", "--force", "--sign", "-", "--options", "runtime,library",
+                    "--identifier", identifier, str(target)], check=True)
     subprocess.run(["codesign", "--verify", "--all-architectures", "--strict", "--verbose=2", str(target)], check=True)
     display = subprocess.run(["codesign", "-d", "-r-", "--verbose=4", str(target)],
                              capture_output=True, text=True, check=True)
@@ -396,6 +448,21 @@ def sign_development_code(target, identifier):
             not re.search(r"^Identifier=" + re.escape(identifier) + r"$", details, re.MULTILINE) or
             not re.search(r"^(?:# )?designated => .+", details, re.MULTILINE)):
         raise RuntimeError(str(target) + " lacks the expected development ad-hoc identity or designated requirement")
+    if target.is_file() and not hardened_flags(details):
+        raise RuntimeError(str(target) + " lacks hardened runtime or library validation")
+
+
+def sign_staged_programs(root, items, identity, keychain=None):
+    """Sign every staged program outside the runtime and Panel.app with the
+    Developer ID identity, under the development roster's identifiers."""
+    for path, kind, *_ in items:
+        path = Path(path).as_posix()
+        if kind != "gobuild" or path == RUNTIME_PROGRAM.as_posix() or path.startswith(PANEL_APP.as_posix() + "/"):
+            continue
+        target = root / path
+        if not target.is_file():
+            raise ValueError(path + " must be assembled before signing")
+        sign_program(target, identity, keychain, Path(path).name)
 
 
 def sign_development_programs(root, items):
@@ -503,6 +570,14 @@ def main():
     ap.add_argument("--signing-keychain", type=Path, help="keychain containing --sign-app-identity")
     a = ap.parse_args()
 
+    canonical_linux = False
+    if a.platform == "linux":
+        policy = release_fact_policy()
+        linux_packages = policy["linux_packages"](a.version)
+        if a.arch not in linux_packages:
+            ap.error("Linux release requires --arch " + " or ".join(linux_packages))
+        canonical_linux = policy["requires_signed_linux"](a.version)
+
     if a.sign_app_identity and a.platform != "macos":
         sys.exit("FAIL  --sign-app-identity is only valid for the macOS package")
     if a.signing_keychain and not a.sign_app_identity:
@@ -519,15 +594,15 @@ def main():
     if not a.license.is_file():
         sys.exit(f"FAIL  --license {a.license} is not a file, and the package installs one")
 
-    items = payload(a.platform)
-    owner = feature_of(a.platform)
+    items = payload(a.platform, canonical_linux)
+    owner = feature_of(a.platform, canonical_linux)
 
-    def have(kind, path, source):
+    def have(kind, path, source, frm):
         if source == "posix" or kind == "license":
             return True
         if kind in ("gobuild", "swiftbuild") and a.bin is not None:
             return (a.bin / Path(path).name).is_file()
-        if kind == "copy" and a.bin is not None and (a.bin / Path(path).name).is_file():
+        if kind == "copy" and bin_asset(a.bin, path, frm) is not None:
             return True
         return source in src
 
@@ -537,21 +612,21 @@ def main():
     # note says which, the way the Windows build gates a feature away. The
     # Panel's Swift launcher is BASE too: it is bundled whenever it builds,
     # the way the Windows package's Tools feature bundles it, not a choice.
-    unbuildable = [p for p, k, s, _, _ in items
-                   if k in ("gobuild", "swiftbuild", "copy") and owner[p] == BASE and not have(k, p, s)]
+    unbuildable = [p for p, k, s, f, _ in items
+                   if k in ("gobuild", "swiftbuild", "copy") and owner[p] == BASE and not have(k, p, s, f)]
     if unbuildable:
         sys.exit(f"FAIL  no --src and no --bin for {', '.join(unbuildable)}; "
                  f"required service payload is missing")
-    off = {owner[p]: s for p, k, s, _, _ in items
-           if k in ("gobuild", "swiftbuild") and not have(k, p, s)}
+    off = {owner[p]: s for p, k, s, f, _ in items
+           if k in ("gobuild", "swiftbuild") and not have(k, p, s, f)}
     for feature, source in sorted(off.items()):
         print(f"note  the {feature} feature is not in this package: no --src {source} and no "
               f"{source} program in --bin, so there is nothing to offer")
-    for path, kind, source, _, _ in items:
-        if owner[path] not in off and not have(kind, path, source):
+    for path, kind, source, frm, _ in items:
+        if owner[path] not in off and not have(kind, path, source, frm):
             print(f"note  {path} left out: no --src {source}")
     items = [it for it in items
-             if owner[it[0]] not in off and have(it[1], it[0], it[2])]
+             if owner[it[0]] not in off and have(it[1], it[0], it[2], it[3])]
     carried = [f for f in FEATURES if any(owner[p] == f for p, *_ in items)]
     pinned(src, want)
 
@@ -562,12 +637,10 @@ def main():
     root = work / "root"
 
     if a.platform == "linux":
-        if a.arch not in ARCHES:
-            sys.exit("FAIL  --arch amd64 or arm64 is required for linux")
         files = stage(items, src, root, "linux", a.arch, prebuilt=a.bin, license=a.license)
-        write_features(root, files, owner)
-        top = f"abstraction-{a.version}-linux-{a.arch}"
-        out = tarball(root, files, a.out / f"{top}.tar.gz", top)
+        write_features(root, files, owner, canonical_linux)
+        name = linux_packages[a.arch]
+        out = tarball(root, files, a.out / name, name.removesuffix(".tar.gz"))
     else:
         needs("pkgbuild", "productbuild", "swiftc")
         needs("codesign")
@@ -589,6 +662,9 @@ def main():
             (root / path).chmod(mode)
         if a.sign_app_identity:
             sign_runtime(root, a.sign_app_identity, a.signing_keychain)
+            # Every other staged program (inventoryd, modelhostd and the rest)
+            # carries the same hardened signature, or its handoff is refused.
+            sign_staged_programs(root, items, a.sign_app_identity, a.signing_keychain)
             signature = sign_panel_app(root, a.sign_app_identity, a.signing_keychain)
         else:
             signature = sign_development_programs(root, items)

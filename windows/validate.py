@@ -9,6 +9,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from feature_invariants import FEATURE_NAMES, check_installed_declarations, check_login_source  # noqa: E402
+from catalog_components import catalog_members  # noqa: E402
 
 # The vocabulary payload.tsv's "feature" column draws from; shared with
 # installer/posix/payload.tsv through feature_invariants.py. Windows never
@@ -21,15 +22,13 @@ FILELESS = {"Path"}
 # installs nothing, is hidden from the feature list, and is at level 0, so
 # nobody ticks a box that does nothing. Every rule below that asks what a
 # feature installs skips these and asks instead that they stay empty.
-HELD = {"NasDownload"}
+HELD = set()
 # What each feature's tick is when the list opens, as INSTALLLEVEL is 1 by
 # default: 1 on, 1000 off, 0 hidden and never installed. The number lives in
 # abstraction.wxs and is recorded here so a level nobody meant to change is a
 # failure rather than a silent change of what a default install contains.
 LEVELS = {"Service": 1, "Tools": 1, "Path": 1, "Developer": 1000,
-          "LocalStores": 1, "ModelHost": 1, "LemonadeImage": 1,
-          "PyTorchImage": 1,
-          "McpGateway": 1, "NasDownload": 0}
+          "LocalStores": 1, "ModelHost": 1, "McpGateway": 1}
 KINDS = {"gobuild", "copy", "authored"}
 # build.py's GOARCH keys. Not imported from build.py: build.py imports rows
 # from this module, and importing back would be circular. The two are kept
@@ -71,39 +70,58 @@ UPGRADE_CONDITIONS = {"machine": "ALLUSERS AND WIX_UPGRADE_DETECTED AND NOT REMO
 # exclusion. Restart Manager gets its earlier opportunistic pass at
 # InstallValidate. (action, scope, ExeCommand, Execute, Impersonate, Return)
 UPGRADE_CHAIN = (
-    ("RestartPreviousSupervisor", "machine", "service start --machine", "rollback", "no", "ignore"),
+    ("RestartPreviousSupervisor", "machine", 'service start --machine --programs "[OaPackagePrograms]"', "rollback", "no", "ignore"),
     ("BeginMachineUpgradeExclusion", "machine",
-     'service begin-upgrade --machine "[APPLICATIONFOLDER]." --related "[WIX_UPGRADE_DETECTED]" --chain "[OAUPGRADECHAIN]"', "deferred", "no", "check"),
-    ("EndMachineUpgradeExclusion", "machine", "service end-upgrade --machine", "commit", "no", "check"),
-    ("RestartPreviousUserSupervisor", "user", 'service start --related "[WIX_UPGRADE_DETECTED]"', "rollback", "yes", "ignore"),
+     'service begin-upgrade --machine "[APPLICATIONFOLDER]." --related "[WIX_UPGRADE_DETECTED]" --chain "[OAUPGRADECHAIN]" '
+     '--incoming "[ProductCode]" "[ProductVersion]"', "deferred", "no", "check"),
+    ("EndMachineUpgradeExclusion", "machine",
+     'service end-upgrade --machine --incoming "[ProductCode]" --folder "[APPLICATIONFOLDER]." --programs "[OaPackagePrograms]"',
+     "commit", "no", "check"),
+    ("RestartPreviousUserSupervisor", "user",
+     'service start --related "[WIX_UPGRADE_DETECTED]" --programs "[OaPackagePrograms]"', "rollback", "yes", "ignore"),
     ("BeginUserUpgradeExclusion", "user",
-     'service begin-upgrade --user "[APPLICATIONFOLDER]." --related "[WIX_UPGRADE_DETECTED]"', "deferred", "yes", "check"),
-    ("EndUserUpgradeExclusion", "user", "service end-upgrade --user", "commit", "yes", "check"),
+     'service begin-upgrade --user "[APPLICATIONFOLDER]." --related "[WIX_UPGRADE_DETECTED]" '
+     '--incoming "[ProductCode]" "[ProductVersion]"', "deferred", "yes", "check"),
+    ("EndUserUpgradeExclusion", "user",
+     'service end-upgrade --user --incoming "[ProductCode]" --folder "[APPLICATIONFOLDER]." --programs "[OaPackagePrograms]"',
+     "commit", "yes", "check"),
     # A real removal holds the same exclusion for its own folder, so no
     # client activation restarts the host from an image being removed
     # (owner's PC, 2026-11-01).
-    ("RestartRemovedSupervisor", "machine removal", "service start --machine", "rollback", "no", "ignore"),
+    ("RestartRemovedSupervisor", "machine removal",
+     'service start --machine --folder "[APPLICATIONFOLDER]." --programs "[OaPackagePrograms]"', "rollback", "no", "ignore"),
     ("BeginMachineRemovalExclusion", "machine removal",
      'service begin-removal --machine "[APPLICATIONFOLDER]."', "deferred", "no", "check"),
     ("EndMachineRemovalExclusion", "machine removal", "service end-upgrade --machine", "commit", "no", "check"),
-    ("RestartRemovedUserSupervisor", "user removal", 'service start --user "[APPLICATIONFOLDER]." [ProductVersion]', "rollback", "yes", "ignore"),
+    ("RestartRemovedUserSupervisor", "user removal",
+     'service start --user "[APPLICATIONFOLDER]." [ProductVersion] --programs "[OaPackagePrograms]"', "rollback", "yes", "ignore"),
     ("BeginUserRemovalExclusion", "user removal",
      'service begin-removal --user "[APPLICATIONFOLDER]."', "deferred", "yes", "check"),
     ("EndUserRemovalExclusion", "user removal", "service end-upgrade --user", "commit", "yes", "check"),
 )
 UPGRADE_BINARY = "payload/tools/openabstractions.exe"
-# After the new version is committed, and only then, the predecessor is
-# removed. (action, Execute, Return, After, Condition, FileRef, ExeCommand)
+# Verify the installed files during the upgrade, before any installed program
+# may run. After commit and predecessor removal, the machine registration is
+# reasserted from the same package Binary. Each row gives the executable ref
+# and scope attributes expected in the compiled authoring source.
 LATE_REMOVAL = (
-    ("RollbackSupervisor", "rollback", "ignore", "InstallFiles",
-     'ALLUSERS AND NOT Installed AND NOT (REMOVE="ALL") AND NOT WIX_UPGRADE_DETECTED', "openabstractions.exe", "host unregister"),
+    ("VerifyMachinePrograms", "deferred", "check", "InstallFiles",
+     "ALLUSERS AND WIX_UPGRADE_DETECTED AND NOT REMOVE", "BinaryRef", "UpgradeSupervisorCode", "no",
+     'service verify-programs --machine "[APPLICATIONFOLDER]." --programs "[OaPackagePrograms]"'),
+    ("VerifyUserPrograms", "deferred", "check", "VerifyMachinePrograms",
+     "NOT ALLUSERS AND WIX_UPGRADE_DETECTED AND NOT REMOVE", "BinaryRef", "UpgradeSupervisorCode", "yes",
+     'service verify-programs --user "[APPLICATIONFOLDER]." --programs "[OaPackagePrograms]"'),
+    ("RollbackSupervisor", "rollback", "ignore", "VerifyUserPrograms",
+     'ALLUSERS AND NOT Installed AND NOT (REMOVE="ALL") AND NOT WIX_UPGRADE_DETECTED', "FileRef", "openabstractions.exe", "no", "host unregister"),
     ("RegisterSupervisor", "deferred", "check", "RollbackSupervisor",
-     'ALLUSERS AND NOT Installed AND NOT (REMOVE="ALL") AND NOT WIX_UPGRADE_DETECTED', "openabstractions.exe", "host register"),
+     'ALLUSERS AND NOT Installed AND NOT (REMOVE="ALL") AND NOT WIX_UPGRADE_DETECTED', "FileRef", "openabstractions.exe", "no", "host register"),
     ("RegisterSupervisorAfterRemoval", "immediate", "check", "RemoveExistingProducts",
-     "ALLUSERS AND WIX_UPGRADE_DETECTED AND NOT REMOVE", "openabstractions.exe", "host register"),
-    ("StartUserRuntime", "immediate", "check", "RegisterSupervisorAfterRemoval",
-     'NOT ALLUSERS AND NOT (REMOVE="ALL") AND NOT UPGRADINGPRODUCTCODE', "openabstractionsw.exe",
-     "start --require-unelevated"),
+     "ALLUSERS AND WIX_UPGRADE_DETECTED AND NOT REMOVE", "BinaryRef", "UpgradeSupervisorCode", None,
+     'host register --folder "[APPLICATIONFOLDER]." --programs "[OaPackagePrograms]"'),
+    # Starting the runtime never fails the install (session 0 ended 1722/1603).
+    ("StartUserRuntime", "immediate", "ignore", "RegisterSupervisorAfterRemoval",
+     'NOT ALLUSERS AND NOT (REMOVE="ALL") AND NOT UPGRADINGPRODUCTCODE', "BinaryRef", "UpgradeSupervisorCode", "yes",
+     'service start-installed --user "[APPLICATIONFOLDER]." --programs "[OaPackagePrograms]" --require-unelevated'),
 )
 UPGRADE_MESSAGES = {
     "binary": "abstraction.wxs: the upgrade actions must run the embedded incoming openabstractions.exe "
@@ -153,8 +171,12 @@ def check_panel_upgrade_registration(root):
                 bad.append(f'abstraction.wxs: {name} must restore only the current Panel in its exact scope after {anchor}')
             anchor = name
     presenter = sequence.get('StartMachinePresenter')
-    if presenter is None or presenter.get('After') != anchor:
-        bad.append('abstraction.wxs: machine presenter must follow checked Panel registration restoration')
+    presenter_action = actions.get('StartMachinePresenter')
+    presenter_expected = {'Id': 'StartMachinePresenter', 'BinaryRef': 'UpgradeSupervisorCode', 'Execute': 'immediate',
+                          'Impersonate': 'yes', 'Return': 'ignore',
+                          'ExeCommand': 'service start-installed --machine "[APPLICATIONFOLDER]." --programs "[OaPackagePrograms]"'}
+    if presenter is None or presenter.get('After') != anchor or presenter_action is None or presenter_action.attrib != presenter_expected:
+        bad.append('abstraction.wxs: the embedded machine presenter start must follow checked Panel registration restoration')
     return bad
 
 
@@ -176,19 +198,22 @@ def check_supervisor_removal(root):
     return []
 
 
-# TEMPORARY EXCEPTION (TODO.md "Temporary exception: sandbox root
-# attributes"): a machine install gives OA's sandbox capability one
-# non-inherited attributes entry on the system drive's root and the profiles
-# folder, and removal takes exactly that entry back. Each row is (action,
-# Execute, Return, After, Before, Condition); every one runs installed
-# openabstractions.exe as LocalSystem. Delete the rows with the actions.
+# A machine install gives the capability of each app whose box declaration
+# carries the ancestor-attributes widening one non-inherited attributes entry
+# on the system drive's root and the profiles folder, and removal takes the
+# entries back (provider kit KIT-S7, ruling 49 item 1). Each row is (action,
+# Execute, Return, After, Before, Condition, command); every one runs as
+# LocalSystem and returns its verdict. Grant uses the package's Binary table
+# copy so a pre-existing installed file cannot supply the running program.
 SANDBOX_ROOTS = (
-    ("RollbackSandboxRoots", "rollback", "ignore", "RegisterSupervisor", None,
+    ("RollbackSandboxRoots", "rollback", "check", "RegisterSupervisor", None,
      'ALLUSERS AND Privileged AND NOT Installed AND NOT (REMOVE="ALL") AND NOT WIX_UPGRADE_DETECTED',
      "host sandbox-roots revoke"),
-    ("GrantSandboxRoots", "deferred", "ignore", "RollbackSandboxRoots", None,
+    ("GrantSandboxRoots", "deferred", "check", "RollbackSandboxRoots", None,
      'ALLUSERS AND Privileged AND NOT (REMOVE="ALL")', "host sandbox-roots grant"),
-    ("RevokeSandboxRoots", "deferred", "ignore", None, "RemoveFiles",
+    ("RemoveAccountSandboxes", "deferred", "check", None, "RevokeSandboxRoots",
+     'ALLUSERS AND Privileged AND REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE', "service remove-sandboxes --all-accounts"),
+    ("RevokeSandboxRoots", "deferred", "check", None, "RemoveFiles",
      'ALLUSERS AND Privileged AND REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE', "host sandbox-roots revoke"),
 )
 
@@ -199,6 +224,20 @@ LEFTOVER_SANDBOXES = ("RemoveLeftoverSandboxes", "service remove-sandboxes",
                       'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT (AdminUser AND NOT ALLUSERS)')
 
 
+# Machine actions that run the Binary-table copy of openabstractions.exe as
+# LocalSystem: the repair of a squatted %ProgramData%\abstraction before
+# CreateFolders (MACHINE-FOLDER-SQUATTED), and the deletion of the machine
+# sandbox records once a machine removal commits (provider kit KIT-S9, ruling
+# 2026-11-26 item 3). Each row is (action, Execute, Return, After, Before,
+# Condition, command).
+MACHINE_FOLDER_ACTIONS = (
+    ("RepairMachineFolder", "deferred", "check", None, "CreateFolders",
+     'ALLUSERS AND Privileged AND NOT (REMOVE="ALL")', "service repair-machine-folder"),
+    ("RemoveSandboxRecords", "commit", "ignore", "RevokeSandboxRoots", None,
+     'ALLUSERS AND Privileged AND REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE', "service remove-sandboxes --records"),
+)
+
+
 def check_sandbox_roots(root):
     def find(tag, key, value):
         return next((el for el in root.iter() if untag(el) == tag and el.get(key) == value), None)
@@ -207,25 +246,42 @@ def check_sandbox_roots(root):
     action, command, condition = LEFTOVER_SANDBOXES
     element, row = find("CustomAction", "Id", action), find("Custom", "Action", action)
     if (element is None or element.get("FileRef") != "openabstractions.exe" or element.get("ExeCommand") != command
-            or element.get("Execute") != "immediate" or element.get("Return") != "ignore"
+            or element.get("Execute") != "immediate" or element.get("Return") != "check"
             or element.get("Impersonate") is not None or row is None or row.get("Before") != "RemoveFiles"
             or row.get("After") is not None or row.get("Condition") != condition):
         bad.append(f"abstraction.wxs: {action} must be an immediate action running installed openabstractions.exe "
-                   f"`{command}` as the removing account with return=ignore, before RemoveFiles under exactly "
+                   f"`{command}` as the removing account with return=check, before RemoveFiles under exactly "
                    f"{condition!r}, so a crashed session's grants do not outlive the program")
     for action, execute, returns, after, before, condition, command in SANDBOX_ROOTS:
         element = find("CustomAction", "Id", action)
         row = find("Custom", "Action", action)
-        expected = {"FileRef": "openabstractions.exe", "ExeCommand": command, "Execute": execute,
+        grant = action == "GrantSandboxRoots"
+        expected = {"FileRef": None if grant else "openabstractions.exe",
+                    "BinaryRef": "UpgradeSupervisorCode" if grant else None,
+                    "ExeCommand": command, "Execute": execute,
                     "Impersonate": "no", "Return": returns}
         if (element is None or any(element.get(k) != v for k, v in expected.items())
                 or row is None or row.get("After") != after or row.get("Before") != before
                 or row.get("Condition") != condition):
-            bad.append(f"abstraction.wxs: {action} must be a {execute} LocalSystem action running installed "
+            source = "the Binary-table" if grant else "installed"
+            bad.append(f"abstraction.wxs: {action} must be a {execute} LocalSystem action running {source} "
                        f"openabstractions.exe `{command}` with return={returns}, scheduled "
                        f"{'after ' + after if after else 'before ' + before} under exactly {condition!r}: "
-                       "the sandbox root entries are written only by a machine install and taken back only "
-                       "by a real removal (a temporary exception)")
+                       "the sandbox root entries are written only by a machine install, and a machine removal "
+                       "takes them and every account's sandbox grants back with a verdict")
+    for action, execute, returns, after, before, condition, command in MACHINE_FOLDER_ACTIONS:
+        element = find("CustomAction", "Id", action)
+        row = find("Custom", "Action", action)
+        expected = {"BinaryRef": "UpgradeSupervisorCode", "FileRef": None, "ExeCommand": command, "Execute": execute,
+                    "Impersonate": "no", "Return": returns}
+        if (element is None or any(element.get(k) != v for k, v in expected.items())
+                or row is None or row.get("After") != after or row.get("Before") != before
+                or row.get("Condition") != condition):
+            bad.append(f"abstraction.wxs: {action} must be a {execute} LocalSystem action running the Binary-table "
+                       f"openabstractions.exe `{command}` with return={returns}, scheduled "
+                       f"{'after ' + after if after else 'before ' + before} under exactly {condition!r}: "
+                       "a machine install repairs %ProgramData%\\abstraction before its folders are created, and "
+                       "a committed machine removal deletes the machine sandbox records")
     return bad
 
 
@@ -235,7 +291,6 @@ def check_sandbox_roots(root):
 # build variable that gates the feature, and the program.
 ENGINE_UNLOCK = {
     "UnlockModelHostEngine": ("ModelHost", "ModelHost", "modelhostd.exe"),
-    "UnlockLemonadeEngine": ("LemonadeImage", "LemonadeImage", "lemonaded.exe"),
 }
 
 
@@ -296,7 +351,7 @@ def check_early_upgrade_bundle(root, bundle=None, go_source=None):
     expected = dict(Id='BeginCoreUpgrade', SourceFile='$(var.UpgradeBinary)', PerMachine='yes', Vital='no', Cache='remove',
                     DetectCondition='false', InstallCondition='OACorePrior = 5 AND WixBundleAction = 6',
                     InstallArguments='service begin-upgrade --machine --installed --chain [OAUpgradeChain]',
-                    UninstallArguments='service start --machine')
+                    UninstallArguments='$(var.UpgradeRollbackArguments)')
     chains = [e for e in bundle.iter() if untag(e) == 'Chain']
     early = [e for e in bundle.iter() if e.get('Id') == 'BeginCoreUpgrade']
     core = [e for e in bundle.iter() if untag(e) == 'MsiPackage' and e.get('Id') == 'OpenAbstractions']
@@ -356,16 +411,17 @@ def check_upgrade_shutdown(root):
     flush = find("InstallExecute")
     if flush is None or flush.get("After") != previous or flush.get("Before") is not None:
         bad.append(UPGRADE_MESSAGES["flush"])
-    for action, execute, returns, after, condition, file, command in LATE_REMOVAL:
+    for action, execute, returns, after, condition, reference, file, impersonate, command in LATE_REMOVAL:
         element = find("CustomAction", "Id", action)
         row = find("Custom", "Action", action)
+        other = "FileRef" if reference == "BinaryRef" else "BinaryRef"
         if (element is None or element.get("Execute") != execute or element.get("Return") != returns
-                or element.get("FileRef") != file or element.get("ExeCommand") != command
+                or element.get(reference) != file or element.get(other) is not None
+                or element.get("Impersonate") != impersonate or element.get("ExeCommand") != command
                 or row is None or row.get("After") != after or row.get("Before") is not None
                 or row.get("Condition") != condition):
-            bad.append(f"abstraction.wxs: {action} must be an {execute} action running installed {file} "
-                       f"`{command}` with return={returns}, scheduled after {after} under exactly {condition!r}, "
-                       "so the predecessor's own uninstall cannot delete the shared host service this version registered")
+            bad.append(f"abstraction.wxs: {action} must be an {execute} action with {reference}={file} "
+                       f"`{command}` and return={returns}, after {after} under exactly {condition!r}")
     return bad
 
 
@@ -573,6 +629,8 @@ def built(msi, wix, root, gated):
             for el in root.iter() if untag(el) == "File"}
     bad = [f"{msi.name}: carries file {fid}, which abstraction.wxs does not install"
            for fid in sorted(inside - set(want))]
+    bad += [f"{msi.name}: carries {member}, a catalog component that installs from its own installer"
+            for member in catalog_members(sorted(want.get(fid, fid) for fid in inside))]
     for fid, path in want.items():
         if fid in inside:
             continue
@@ -779,6 +837,8 @@ def main():
             bad.append(f"abstraction.wxs: PATH carries {folder or 'the install root'!s}, "
                        f"which no installed file lands in")
 
+    bad += [f"payload.tsv: {member} is a catalog component, which installs from its own installer"
+            for member in catalog_members(sorted(payload))]
     targets = sorted(p for p, (_, sign) in payload.items() if sign == "yes")
 
     for line in bad:
@@ -803,7 +863,7 @@ def main():
     for package in ("abstraction-x64.msi", "abstraction-arm64.msi"):
         print(f"      {package}")
         for t in targets:
-            if package == "abstraction-arm64.msi" and t in {"tools/lemonaded.exe", "tools/pytorchd.exe", "tools/abstraction_ipc.dll"}:
+            if package == "abstraction-arm64.msi" and t == "tools/abstraction_ipc.dll":
                 continue
             print(f"        {t}{'   (gated: absent unless supplied by source or prebuilt binary)' if t in gated else ''}")
 

@@ -4,7 +4,7 @@ Run as root on a disposable Linux host with systemd as PID 1 (for example WSL
 Ubuntu with systemd enabled):
 
   python3 installer/posix/qualify_linux.py --run \\
-      --archive abstraction-<version>-linux-amd64.tar.gz \\
+      --archive openabstractions-<version>-linux-x64.tar.gz \\
       --ipc-prefix <installed shared abstraction_ipc prefix> \\
       --python <directory holding installed identity, facade, logging and config packages> \\
       --evidence evidence.json [--account NAME] [--source-revision REV]
@@ -24,6 +24,7 @@ import ctypes
 import hashlib
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -63,8 +64,8 @@ try:
         import abstraction.config as config
         import abstraction.logging as logging
         machine = Machine(library=library, timeout=5)
-        snapshot = machine.resolve_config(scope=Scope.LOCAL).read(config.RunOverrides())
-        machine.resolve_log(scope=Scope.LOCAL).write(logging.Record(
+        snapshot = machine.resolve_config_reader(scope=Scope.LOCAL).read(config.RunOverrides())
+        machine.resolve_logging_sink(scope=Scope.LOCAL).write(logging.Record(
             schema=1, time="2026-09-15T12:00:00.000000Z", level=2,
             msg="linux qualification", attrs={"fixture": "qualify_linux"}))
         out.update(status="OK", config_stamp=snapshot.stamp, endpoint=library.runtime_endpoint())
@@ -73,7 +74,7 @@ try:
         from abstraction.facade.client import Machine
         selected = library.select_runtime(timeout=5)
         wrong = ServerExpectation(selected.principal_kind, selected.principal, selected.program + ".wrong")
-        Machine(library=library, server=wrong, timeout=5).resolve_config(scope=Scope.LOCAL)
+        Machine(library=library, server=wrong, timeout=5).resolve_config_reader(scope=Scope.LOCAL)
         out.update(status="OK")
     else:
         out.update(status="EXCEPTION", detail="unknown probe mode")
@@ -92,6 +93,17 @@ print(json.dumps(out))
 
 class Failure(Exception):
     pass
+
+
+def archive_layout(name):
+    """Select the fixture's exact package root and installed ownership ledger."""
+    owner = runpy.run_path(str(Path(__file__).with_name("build.py")))["release_fact_policy"]()
+    label, linux, _ = name.partition("-linux-")
+    _, prefix, version = label.partition("-")
+    if not linux or not prefix or not owner["VERSION"].fullmatch(version) or name not in owner["linux_packages"](version).values():
+        raise Failure("archive name differs from the versioned Linux package roster")
+    share = "openabstractions" if owner["requires_signed_linux"](version) else "abstraction"
+    return name.removesuffix(".tar.gz"), share
 
 
 def sha256(path):
@@ -337,27 +349,40 @@ class Qualification:
         outcome.update(detail)
         return described, outcome
 
-    def cases(self, archive):
+    def cases(self, archive, layout):
         home = Path(self.home)
+        top, share_name = layout
+        share = home / ".local/share" / share_name
+        modern = share_name == "openabstractions"
+        programs = (*PROGRAMS, "Abstraction Panel") if modern else PROGRAMS
+        desktop = home / ".local/share/applications/com.openabstractions.Panel.desktop"
         work = home / "qualification"
         self.user(["mkdir", "-p", work / "extract"])
         staged = work / archive.name
         shutil.copyfile(archive, staged)
+        expected = self.evidence["candidate"]
+        if (staged.stat().st_size, sha256(staged)) != (expected["bytes"], expected["sha256"]):
+            raise Failure("staged archive bytes differ from the selected Linux package")
         os.chown(staged, self.uid, self.gid)
         self.probe_path = str(work / "probe.py")
         Path(self.probe_path).write_text(PROBE, encoding="utf-8")
         os.chown(self.probe_path, self.uid, self.gid)
         self.user(["tar", "-xzf", staged, "-C", work / "extract"], timeout=120)
-        packages = [p for p in (work / "extract").iterdir() if p.is_dir()]
-        if len(packages) != 1:
-            raise Failure(f"expected one package directory, found {[p.name for p in packages]}")
-        installer = packages[0] / "install.sh"
+        package = work / "extract" / top
+        if list(package.parent.iterdir()) != [package] or package.is_symlink() or not package.is_dir():
+            raise Failure("extracted package root differs from the selected Linux package")
+        installer = package / "install.sh"
+        if installer.is_symlink() or not installer.is_file():
+            raise Failure("selected Linux package has no ordinary install.sh")
         program = str(home / ".local/bin/openabstractions")
 
         # Installation
         result = self.user([installer], timeout=240, check=False)
         self.record("install: package install.sh completes as the nonadmin account", result.returncode == 0,
                     rc=result.returncode, output=tail(result, 800))
+        if modern:
+            self.record("install: Panel program and desktop entry are present",
+                        (home / ".local/bin/Abstraction Panel").is_file() and desktop.is_file())
         ok, detail = self.ready_status(20)
         self.record("install: every default runtime contract resolves", ok, **detail)
         unit = self.show("abstraction-runtime.service", "LoadState", "ActiveState", "MainPID", "NRestarts", "Type",
@@ -368,33 +393,26 @@ class Qualification:
         image = os.readlink(f"/proc/{pid}/exe")
         self.record("install: runtime process image is the installed executable",
                     image == os.path.realpath(program), main_pid=pid, image=image,
-                    installed_sha256={name: sha256(home / ".local/bin" / name) for name in PROGRAMS})
+                    installed_sha256={name: sha256(home / ".local/bin" / name) for name in programs})
         started = self.user(["openabstractions", "start", "--timeout", "10s"], timeout=40, check=False)
         self.record("install: start is idempotent for a running runtime",
                     started.returncode == 0 and self.runtime()["MainPID"] == pid,
                     rc=started.returncode, main_pid_after=self.runtime()["MainPID"])
 
-        # A download through the runtime, with no store named.
-        served = work / "served"
-        served.mkdir()
-        payload = uuid.uuid4().hex.encode()
-        (served / "thing.bin").write_bytes(payload)
+        # Use the immutable public fixture from the hosted installed check.
+        source = ("https://raw.githubusercontent.com/openabstractions/redist/"
+                  "38f7e5b0283c0ba7a98019d0ac6626d714c51df7/posix/README.md")
+        expected_sha256 = "714512b598dc1d4f798457099771551e3877624599477d5612ef5bd9e721a5e6"
         out = work / "downloaded"
         self.user(["mkdir", "-p", out])
-        origin = subprocess.Popen([sys.executable, "-u", "-m", "http.server", "0", "--bind", "127.0.0.1", "--directory", str(served)],
-                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        try:
-            port = int(origin.stdout.readline().split("port ")[1].split(" ")[0])
-            fetched = self.user(["openabstractions", "download", f"http://127.0.0.1:{port}/thing.bin",
-                                 "--out", out, "--json", "--timeout", "60s"], timeout=90, check=False)
-        finally:
-            origin.kill()
-            origin.wait(10)
+        delivered = out / "README.md"
+        fetched = self.user(["openabstractions", "download", source, "--sha256", expected_sha256,
+                             "--out", delivered, "--json", "--timeout", "60s"], timeout=90, check=False)
         report = json.loads(fetched.stdout) if fetched.returncode == 0 else {}
         operation = (report.get("receipt") or {}).get("operation_id", "-")
         self.record("download: the runtime fetches it and the command delivers the bytes",
                     fetched.returncode == 0 and (report.get("snapshot") or {}).get("state") == "complete"
-                    and (out / "thing.bin").is_file() and (out / "thing.bin").read_bytes() == payload,
+                    and delivered.is_file() and sha256(delivered) == expected_sha256,
                     rc=fetched.returncode, output=tail(fetched, 800))
         shown = self.user(["openabstractions", "jobs", "show", operation, "--json"], timeout=30, check=False)
         observed = json.loads(shown.stdout) if shown.returncode == 0 else {}
@@ -458,15 +476,19 @@ class Qualification:
         self.record("reinstall: installation-selected trust still resolves and calls", trusted.get("status") == "OK", **trusted)
 
         # Removal
-        result = self.user([home / ".local/share/abstraction/uninstall.sh"], timeout=240, check=False)
+        result = self.user([share / "uninstall.sh"], timeout=240, check=False)
         states = {u: self.show(u, "LoadState", "ActiveState") for u in UNITS}
         self.record("removal: uninstall.sh completes and every unit is stopped and unregistered",
                     result.returncode == 0 and all(s.get("LoadState") == "not-found" and s.get("ActiveState") == "inactive"
                                                    for s in states.values()),
                     rc=result.returncode, units=states, output=tail(result, 900))
-        leftovers = [str(p) for p in [home / ".local/bin" / n for n in PROGRAMS]
+        owned = [home / ".local/bin" / n for n in programs]
+        owned += [share / name for name in ("MANIFEST", "uninstall.sh")]
+        if modern:
+            owned.append(desktop)
+        leftovers = [str(p) for p in owned
                      + [home / ".config/systemd/user" / u for u in UNITS]
-                     + [home / ".local/share/abstraction/MANIFEST", home / ".local/share/abstraction/uninstall.sh"] if p.exists()]
+                     if p.exists()]
         self.record("removal: installed programs, unit files and removal ledger are absent", not leftovers, leftovers=leftovers)
         retained = {"sentinel_intact": sentinel.is_file() and sentinel.read_text() == token,
                     "runtime_state_dir": (home / ".local/share/openabstractions/runtime-v1").exists(),
@@ -477,7 +499,7 @@ class Qualification:
                     removed.get("status") == "UNTRUSTED", **removed)
         # The installed program is gone; the candidate's own executable from the
         # extracted package observes the removed runtime.
-        candidate = packages[0] / "payload/.local/bin/openabstractions"
+        candidate = package / "payload/.local/bin/openabstractions"
         ok, detail = self.status(candidate)
         reported = bool(detail.get("contracts")) and all(v != "resolved" for v in detail["contracts"].values())
         bootstrap = (detail.get("bootstrap") or {}).get("state")
@@ -487,6 +509,11 @@ class Qualification:
 
     def run(self):
         archive = Path(self.args.archive).resolve()
+        try:
+            layout = archive_layout(archive.name)
+        except Failure as error:
+            print("STOPPED " + str(error), flush=True)
+            return 1
         self.evidence["candidate"] = {"archive": archive.name, "bytes": archive.stat().st_size, "sha256": sha256(archive),
                                       "source_revision": self.args.source_revision}
         version = self.root(["systemctl", "--version"]).stdout.splitlines()[0]
@@ -499,7 +526,7 @@ class Qualification:
             clean = root_before.get("manager") == "absent" or (not root_before["unit_files"] and not root_before["units"])
             self.record("precondition: root user manager holds no abstraction units", clean, **root_before)
             self.create_account()
-            self.cases(archive)
+            self.cases(archive, layout)
             passed = True
         except Failure as error:
             self.evidence["failure"] = str(error)

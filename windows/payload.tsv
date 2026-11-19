@@ -8,16 +8,15 @@
 >		MIT and BoringSSL notices. It is on by default; openabstractions models host writes
 >		its declaration later, so this package ships none. Windows ARM64 has
 >		no reviewed local engine pin and does not carry the x64 archive.
->		lemonadeimage is on by default and installs the native Lemonade image provider and its
->		declaration only in x64 builds. The Panel separately selects and
->		downloads the reviewed engine and model after the user approves them.
->		pytorchimage is on by default, x64-only and installs pytorchd alone.
->		Its runtime input ZIP (installer/pytorch_engine.py) is a separate
->		release component Setup downloads through the job service when its
->		picture plan selects the engine; the ZIP retains the CPython, wheel
->		and Hummingbird license notices. Setup prepares the component after
->		separate model approval and writes the provider declaration.
->		Installation carries no model bytes and no runtime inputs.
+>		modelhost also installs residencyd, model residency (oa:residency), which
+>		lends model memory to modelhostd and pytorchd (provider kit KIT-MR1..MR8).
+>		Its source is abstraction-provider-modelbridge and its own gate is
+>		Residency, so a build without it still carries modelhostd.
+>		The core carries no catalog component (owner 2026-11-28). The
+>		Lemonade and PyTorch picture providers each install from their own
+>		engine installer (installer/engines/), and
+>		installer/catalog_components.json lists the files no core package
+>		carries. Installation carries no model bytes and no runtime inputs.
 >		mcpgateway installs the stdio MCP server and is on by default.
 >		nas-download is a feature name held in abstraction.wxs with
 >		nothing behind it: the NAS delegator is a tier inside
@@ -96,12 +95,10 @@ service	tools/openabstractions-system.exe	gobuild	charter	serve/system	yes	windo
 localstores	tools/inventoryd.exe	gobuild	localstores	go/cmd/inventoryd	yes	console
 localstores	tools/declarations/local-stores.json	authored	installer	declarations/local-stores.json	no	-
 modelhost	tools/modelhostd.exe	gobuild	modelhost	go/cmd/modelhostd	yes	console
+modelhost	tools/residencyd.exe	gobuild	modelbridge	go/cmd/residencyd	yes	console
 modelhost	tools/engines/llama-b10825-oa-win-vulkan-x64.zip	copy	modelhostengine	llama-b10825-oa-win-vulkan-x64.zip	no	-
 modelhost	tools/engines/llama-b10825-oa-win-vulkan-x64.receipt.json	copy	modelhostengine	llama-b10825-oa-win-vulkan-x64.receipt.json	no	-
 modelhost	tools/engines/llama.cpp-MIT.txt	authored	installer	engines/llama.cpp-MIT.txt	no	-
 modelhost	tools/engines/BoringSSL-LICENSE.txt	authored	installer	engines/BoringSSL-LICENSE.txt	no	-
-lemonadeimage	tools/lemonaded.exe	gobuild	lemonadeimage	go/cmd/lemonaded	yes	console
-pytorchimage	tools/pytorchd.exe	gobuild	pytorchimage	go/cmd/pytorchd	yes	console
-lemonadeimage	tools/declarations/lemonade-image.json	authored	installer	declarations/lemonade-image.json	no	-
 mcpgateway	tools/openabstractions-mcp.exe	gobuild	charter	mcp-gateway	yes	console
 service	tools/abstraction_ipc.dll	copy	ipclibrary	abstraction_ipc.dll	yes	-

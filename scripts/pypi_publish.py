@@ -32,9 +32,12 @@ PLATFORMS = {
 }
 
 
-def deployment_environment(repo, read=promote.api):
+def deployment_environment(repo, read=promote.api, *, layer=False):
     """Receive the existing redist pypi environment and its deployment rules."""
-    if repo != 'openabstractions/redist':
+    expected = ('openabstractions/abstraction-job', 'openabstractions/abstraction-config',
+                'openabstractions/abstraction-download',
+                'openabstractions/abstraction-rights') if layer else ('openabstractions/redist',)
+    if repo not in expected:
         raise ValueError('PyPI publishing requires openabstractions/redist')
     endpoint = f'repos/{repo}/environments/pypi'
     environment = read(endpoint)
@@ -139,27 +142,59 @@ def wheel_artifacts(artifacts, jobs, source, run_id, latest_attempt):
     return result
 
 
-def unpack_wheel_artifact(blob, artifact, artifact_id, version):
+def checked_sdk_wheels(blob, artifact, artifact_id):
+    """Receive a successful candidate's full checked wheel set."""
     name = artifact['name']
     if hashlib.sha256(blob).hexdigest() != artifact['digest'][7:]:
         raise ValueError(f'{name} differs from its GitHub artifact digest')
-    platform = PLATFORMS[artifact_id]
-    wheel_name = f'abstraction_ipc-{version[1:]}-py3-none-{platform}.whl'
     checksum_name = f'SHA256SUMS.pypi.{artifact_id}'
     with zipfile.ZipFile(io.BytesIO(blob)) as archive:
         entries = archive.infolist()
-        names = [entry.filename for entry in entries]
-        if len(names) != 2 or set(names) != {wheel_name, checksum_name}:
-            raise ValueError(f'{name} has an unexpected wheel or checksum file set')
+        names, wheels = set(), set()
         for entry in entries:
-            if (entry.is_dir() or '/' in entry.filename or '\\' in entry.filename
-                    or (entry.external_attr >> 16) & 0o170000 == 0o120000):
-                raise ValueError(f'{name} contains a non-file or nested path')
-        wheel = archive.read(wheel_name)
+            filename = entry.filename.rstrip('/')
+            if (filename.casefold() in names or
+                    any(not re.fullmatch(r'[A-Za-z0-9_.+-]+', part) or part in ('.', '..')
+                        for part in filename.split('/')) or
+                    (entry.external_attr >> 16) & 0o170000 == 0o120000):
+                raise ValueError(f'{name} contains a linked, duplicate or invalid path')
+            names.add(filename.casefold())
+            if filename == 'build-inputs' or filename.startswith('build-inputs/'):
+                continue
+            if entry.is_dir() or ('/' in filename) or (
+                    filename != checksum_name and not py_wheels.WHEEL_BASENAME.fullmatch(filename)):
+                raise ValueError(f'{name} has an unexpected wheel or checksum file set')
+            if filename != checksum_name:
+                wheels.add(filename)
+        if not wheels or checksum_name.casefold() not in names or sum(archive.getinfo(path).file_size
+                for path in wheels) > 256 * 1024**2 or archive.getinfo(checksum_name).file_size > 64 * 1024:
+            raise ValueError(f'{name} wheel and checksum files exceed their required bounds')
+        observed = {}
         checksum = archive.read(checksum_name).decode('ascii')
-    expected = hashlib.sha256(wheel).hexdigest()
-    if checksum != f'{expected}  {wheel_name}\n':
-        raise ValueError(f'{name} wheel checksum differs or is malformed')
+        for line in checksum.splitlines():
+            match = re.fullmatch(r'([0-9a-f]{64}) [ *](\S+)', line)
+            if match is None or match[2] not in wheels or match[2] in observed:
+                raise ValueError(f'{name} wheel checksum differs or is malformed')
+            wheel = archive.read(match[2])
+            if hashlib.sha256(wheel).hexdigest() != match[1]:
+                raise ValueError(f'{name} wheel checksum differs or is malformed')
+            observed[match[2]] = wheel
+    if set(observed) != wheels:
+        raise ValueError(f'{name} has unlisted wheel bytes')
+    return observed
+
+
+def unpack_wheel_artifact(blob, artifact, artifact_id, version):
+    platform = PLATFORMS[artifact_id]
+    wheel_name = f'abstraction_ipc-{version[1:]}-py3-none-{platform}.whl'
+    wheels = checked_sdk_wheels(blob, artifact, artifact_id)
+    return ipc_wheel(wheels, wheel_name, version)
+
+
+def ipc_wheel(wheels, wheel_name, version):
+    if wheel_name not in wheels:
+        raise ValueError('candidate archive lacks the selected native IPC wheel')
+    wheel = wheels[wheel_name]
     with zipfile.ZipFile(io.BytesIO(wheel)) as wheel_archive:
         metadata_name = f'abstraction_ipc-{version[1:]}.dist-info/METADATA'
         metadata = wheel_archive.read(metadata_name).decode('utf-8')
@@ -169,7 +204,7 @@ def unpack_wheel_artifact(blob, artifact, artifact_id, version):
             if line.startswith(key + ': '):
                 fields.setdefault(key, []).append(line[len(key) + 2:])
     if fields != {'Name': ['abstraction-ipc'], 'Version': [version[1:]]}:
-        raise ValueError(f'{name} has unexpected distribution metadata')
+        raise ValueError(f'{wheel_name} has unexpected distribution metadata')
     return wheel_name, wheel
 
 

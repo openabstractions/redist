@@ -1,7 +1,7 @@
 import json, os, pathlib, subprocess, sys
 sys.path.insert(0, 'scripts')
 sys.path.insert(0, 'windows')
-from app_assets import select_windows_wheel_artifact
+from wheel_inputs import select_windows_wheel_artifact
 from windows_signing import consume_artifact
 repository = os.environ['GITHUB_REPOSITORY']
 run = int(os.environ['GITHUB_RUN_ID'])

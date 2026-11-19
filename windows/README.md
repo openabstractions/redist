@@ -33,15 +33,14 @@ outside this reset. Setup installation receipts are retained.
 
     OpenAbstractions\
       tools\      openabstractions.exe, openabstractionsw.exe, the panel — the one folder on PATH
-                  inventoryd.exe, modelhostd.exe, lemonaded.exe and openabstractions-mcp.exe, when their features are ticked
-        declarations\  local-stores.json and lemonade-image.json with their provider features
+                  inventoryd.exe, modelhostd.exe, residencyd.exe and openabstractions-mcp.exe, when their features are ticked
+        declarations\  local-stores.json with its provider feature
         engines\       reduced llama.cpp b10825 Windows x64 bundle, derivation receipt and license notices with ModelHost
       examples\   three folders, each one runnable .cmd
       dev\        USING.txt, and the curl adapter header when packed
 
 `tools\declarations\` holds the installed OA providers' declaration files,
-such as local-stores with its inventoryd program and the optional Lemonade image
-provider with lemonaded. Core installation registers no third-party server merely
+such as local-stores with its inventoryd program. Core installation registers no third-party server merely
 at its documented default port. Product endpoint records and explicit operator
 entries supply those model servers; an explicitly saved offline server remains
 registered. The POSIX package follows the same rule.
@@ -134,29 +133,34 @@ process and successful identity verification each have separate evidence.
 There is **no scheduled task;** the background supervisor above is the only
 automatic starter of the runtime host.
 
-**TEMPORARY EXCEPTION: sandbox root entries (installed for everyone).** The
-official OpenCode CLI resolves its folder by reading the attributes of every
-ancestor from the drive root down, which an OA sandbox cannot do on `C:\` and
-`C:\Users`. A machine install therefore runs `openabstractions host
-sandbox-roots grant` as LocalSystem after the files are in place: one
-non-inherited entry on the system drive's root and one on the profiles
-folder, `SYNCHRONIZE` and `FILE_READ_ATTRIBUTES` on the folder itself and
-nothing it holds, for the capability every OA sandbox carries
-(`S-1-15-3-1024-2690631898-…`, derived from `openabstractions.sandbox`; facade
-FAC-P3, provider kit KIT-S7). The command writes with
-`SetKernelObjectSecurity`, which changes that folder alone; icacls and
-`SetSecurityInfo` would re-propagate inheritance through the whole drive.
-`host sandbox-roots revoke` runs on a real removal, and on the rollback of a
-fresh install, and removes exactly that entry by SID, rights and flags; a
-successor's upgrade keeps it. `host sandbox-roots show` reports both folders
-without an administrator. A failure is logged to
-`%ProgramData%\abstraction\upgrade-v1\installer-actions.txt` and stops
-nothing. A per-user install writes neither entry; the sandboxed start then
-names both folders and the official CLI stops at `lstat 'C:\'`. The account's
-own folders above a granted path are granted per session and removed at its
-exit. All of this goes, together with the capability, once OpenCode's
-native-realpath fix is released and pinned (TODO.md "Temporary exception:
-sandbox root attributes").
+**Sandbox root entries (installed for everyone).** The official OpenCode CLI
+resolves its folder by reading the attributes of every ancestor from the drive
+root down, which a box cannot do on `C:\` and `C:\Users`. OpenCode's box
+declaration therefore carries the `ancestor-attributes` widening, and its box
+carries OpenCode's own capability, derived from `openabstractions.app.opencode`
+(provider kit KIT-S7, ruling 49 item 1). Every other box carries none. A
+machine install runs `openabstractions host sandbox-roots grant` as
+LocalSystem after the files are in place: one non-inherited entry on the
+system drive's root and one on the profiles folder, `SYNCHRONIZE` and
+`FILE_READ_ATTRIBUTES` on the folder itself and nothing it holds, for each
+declaring app's capability. The provider kit's `roots_windows.go` is the one
+writer: it uses `SetKernelObjectSecurity`, which changes that folder alone;
+icacls and `SetSecurityInfo` would re-propagate inheritance through the whole
+drive. grant first takes back the entries of capabilities its machine record
+(`%ProgramData%\abstraction\sandbox\roots.json`) lists and no declaration
+names, and the entry every sandbox carried before 0.9.0. `host sandbox-roots
+revoke` runs on a real removal and on the rollback of a fresh install, and
+removes each entry by SID, rights and flags; a successor's upgrade keeps them.
+`host sandbox-roots show` reports both folders without an administrator. Each
+action returns its verdict: a failure names the folder and the capability,
+fails the installer step and is also logged to
+`%ProgramData%\abstraction\upgrade-v1\installer-actions.txt`. A revoke that
+failed keeps the capability in the record, and the next install removes the
+entry. A per-user install writes neither entry; the sandboxed start then names
+both folders and the official CLI stops at `lstat 'C:\'`. The account's own
+folders above a granted path are granted per session and removed at its exit.
+Removing the entries altogether, once OpenCode's native-realpath fix is
+released and pinned, is a 0.10.0 ticket.
 
 **The protected-operation helper (installed for everyone only).** A machine
 install also places `tools\openabstractions-system.exe`, the one program OA
@@ -175,12 +179,9 @@ then stays refused with a sentence naming the machine-wide installation.
 | Examples and the panel | `Tools` | on | three examples that run `openabstractions status`, `download` and `jobs` against this install, plus Abstraction Panel |
 | Add to PATH | `Path` | on, a tick of its own | `tools\` on `PATH`; untick it and the programs are still installed |
 | Find existing models | `LocalStores` | on | `inventoryd`, the `abstraction.storage/inventory-source@1` provider, and the declaration file that declares it |
-| Local chat | `ModelHost` | on | `modelhostd` and, on Windows x64, OA's 27-file llama.cpp b10825 Vulkan bundle (24 publisher files and the app-local Visual C++ runtime) for Setup to stage after approval; Windows ARM64 has the provider but no reviewed bundled engine |
-| Pictures on AMD graphics | `LemonadeImage` | on, x64 only | `lemonaded`, the provider that serves image generation, transcription and speech through the Lemonade app Setup installs, and its declaration `lemonade-image.json` |
-| PyTorch local pictures | `PyTorchImage` | on, x64 only | `pytorchd` alone; on a Strix Halo computer Setup downloads its 1.7 GB runtime component (CPython 3.12.10, PyTorch 2.11.0 on ROCm 7.13.0 for gfx1151, Hummingbird-XT source, their notices) once the release catalog pins it, and prepares the engine after the model approval |
+| Local chat | `ModelHost` | on | `modelhostd`, its lender `residencyd` (model residency, when the build has it) and, on Windows x64, OA's 27-file llama.cpp b10825 Vulkan bundle (24 publisher files and the app-local Visual C++ runtime) for Setup to stage after approval; Windows ARM64 has the provider but no reviewed bundled engine |
 | Assistant connection (MCP) | `McpGateway` | on | `openabstractions-mcp`, the local stdio MCP server |
 | Developer files | `Developer` | off | `USING.txt` with the Go module paths and client package names, and the optional curl adapter header when a build carries it |
-| NAS downloads | `NasDownload` | held, hidden | a reserved name that installs nothing; see below |
 
 A provider is a separate process the runtime launches or attaches to, and it
 versions with the runtime it serves. Each one is a feature of this package
@@ -250,17 +251,45 @@ rule and the host holds nothing. The provider-held wake is 0.4.0's stated
 provisional exception, which a wake lease held for the requesting
 application replaces after research (VISION 2026-10-02).
 
-**Pictures on AMD graphics** (`LemonadeImage`), on by default and in x64 builds only.
-`lemonaded` serves image generation, transcription and speech through the
-pinned Lemonade app, and the feature places its declaration
-`lemonade-image.json` beside it. Installing the feature starts no engine and
-downloads no model: Setup in the Panel installs the Lemonade app and
-downloads the reviewed backends and models after the person agrees, then
-configures the provider with `lemonaded`'s own verbs. The declaration names
-each model's files by hash and the provider's `installed.json` as its store;
-the runtime offers a model only while that record names it and the bytes on
-disk match, so a fresh install lists the host as unavailable.
-The runtime starts the provider on the first request that needs it.
+**Catalog engines install on their own** (owner 2026-11-28). The core
+carries no app or engine the Panel's catalog offers
+(`catalog_components.json`). `validate.py`, `build.py`, the Setup builder and
+the POSIX packager refuse a core package that carries one. Each catalog
+engine has its own Windows x64 installer, built by
+`engines/build_engine.py` from `engines/engines.tsv`:
+
+    py -3.12 installer/engines/build_engine.py --engine lemonade --version X.Y.Z --out DIR
+
+"Lemonade Image for OpenAbstractions" places `lemonaded.exe` and its
+declaration `lemonade-image.json`, and "Diffusers Image for OpenAbstractions"
+places `pytorchd.exe`, in the installed core's `tools\` folder and scope:
+everyone's installation when the machine has one, the account's otherwise.
+The program has the standing of every program in that folder, and the runtime
+reads the declaration as the installation's. Installing an engine starts
+nothing and downloads no model; Setup in the Panel installs the engine's
+backends and models after the person agrees. Setup finds the engine by its
+program beside the Panel and, when it is missing, names its installer. An
+upgrade from 0.8.1 removes the `lemonaded.exe` the old core carried and
+leaves the engine and models it set up; installing Lemonade Image for
+OpenAbstractions brings the provider back to them. Removing the engine
+package runs `lemonaded engine unlock` first, as the core's removal did.
+
+Each engine package carries its provider module's own version and installs on
+a core of its `min_core` or newer; it finds the core by the core MSI's
+UpgradeCode and refuses an older core, or none, with one sentence naming the
+version it needs (decisions/RULING-2026-11-28-engine-installers.md). Its
+provider repository's release run publishes it on that repository's releases
+page, the `download` column. `build_engine.py --panel` writes that page and
+`min_core` into the shared table (`mcp-gateway/product/
+engine_installers_generated.go`), and the Catalog row of a missing engine
+names its installer with a "Get engine" button that opens the page.
+`engines/release_engine.py` is that release run's build and sign (`--sign
+none|stub|certum`; it signs the program, packages it and signs the MSI) and
+writes `engine-release.json` and `SHA256SUMS`; attaching them to the release
+needs the owner's yes. `release/preview.py` builds every engine package beside
+the core (`engines/preview_steps.py`), and its Sandbox check installs Lemonade
+Image for OpenAbstractions on the fresh core and on the upgrade from the
+previous release.
 
 **Assistant connection (MCP)** (`McpGateway`), on by default. `openabstractions-mcp` is a local stdio MCP
 server an assistant starts by its absolute path; the runtime never starts it,
@@ -272,10 +301,6 @@ on each `app:<name>` it should see, `abstraction.router/inventory.read` on
 `host:<name>` it may use, and `abstraction.job/acceptance.submit` on
 `abstraction.job/acceptance@1` for durable work. Do not copy the runtime's own
 broad installation grants onto it.
-
-**NAS downloads** is a held name that installs nothing on this machine; the
-runtime only writes a job record into a share a `jobd` elsewhere watches. Its
-feature stays at level 0 and hidden until that delegator becomes a program.
 
 ## OpenAbstractions Setup
 
@@ -361,7 +386,7 @@ The screens the person sees, one per state:
 - Already installed (a registered bundle run again): "OpenAbstractions is installed", the caption "To remove it, open Settings > Apps > Installed apps.", **Repair** and **Cancel**.
 - Progress: "Installing OpenAbstractions", the package being installed (first "Preparing…"), the progress bar and **Cancel**. While Windows checks the core installer before its first progress, which took about two minutes with Smart App Control on, the line reads "Windows is checking the installer…" over a moving bar. **Cancel** asks "Cancel installing OpenAbstractions?".
 - Files in use: "Close these apps to continue:", then "Close them and reopen them afterwards" or "Keep them open and restart later".
-- Success: "OpenAbstractions is ready" (after a repair, "OpenAbstractions is repaired") and **Finish**. After an install, change or repair, a ticked **Open OpenAbstractions** box sits above it. Finish closes Setup and, while the box is ticked, opens OpenAbstractions in the installing account: the setup question when there is setup to do, otherwise the Panel. **Restart** appears only when Windows needs one, and then the box does not. The box is also hidden while Setup runs as administrator, where the setup step refuses to run. Each press of Finish writes one line to the Setup log: `Finish opened OpenAbstractions (--finish --update)`, `Finish closed Setup without opening OpenAbstractions`, or the launch error.
+- Success: "OpenAbstractions is ready" (after a repair, "OpenAbstractions is repaired") and **Finish**. After an install, change or repair, a ticked **Open OpenAbstractions** box sits above it. Finish closes Setup and opens the Panel in the installing account when the box is ticked. Model setup starts from Models or an app request. **Restart** appears only when Windows needs one, and then the box does not. The box is also hidden while Setup runs as administrator, where the setup step refuses to run. Each press of Finish writes one line to the Setup log: `Finish opened OpenAbstractions (--finish --update)`, `Finish closed Setup without opening OpenAbstractions`, or the launch error.
 - Failure: "OpenAbstractions wasn't installed", "Try again. The log file shows what went wrong." with the log link, the error message, **Close**, plus **Restart** only when Windows needs one.
 - Restart, when Windows needs one: "Restart your computer to finish."
 
@@ -421,7 +446,7 @@ OpenAbstractions." in a window under the full installer UI, and in
 The model host and the Lemonade image provider make the engine folders they
 install read-only for the account (inference CONTRACT.md INF-F3), and removal
 leaves those folders as user data. Before either program goes, a removal of
-its feature runs `modelhostd engine unlock` or `lemonaded engine unlock` as
+its core feature or engine package runs `modelhostd engine unlock` or `lemonaded engine unlock` as
 the removing user, which gives that account's engine folders back so they can
 be deleted. Other accounts' folders stay read-only; each account can run the
 same command before the removal. A successor's upgrade runs neither, and a
@@ -434,24 +459,49 @@ and makes it read-only again when every file matches the pin. The Lemonade
 provider's next launch refuses its folders, and Setup offers the Lemonade step
 again.
 
-A machine removal runs `openabstractions host sandbox-roots revoke` before the
-files go, which takes the two sandbox root entries back (a temporary
-exception; see [Scope](#scope)). Run `icacls C:\` before and after to see it.
+A machine removal runs `openabstractions service remove-sandboxes
+--all-accounts` and then `openabstractions host sandbox-roots revoke` as
+LocalSystem before the files go. The first reaches every account: each
+account's sandboxes are listed in `%ProgramData%\abstraction\sandbox\accounts`
+(provider kit KIT-S9), and the command removes every entry naming a listed
+sandbox's container from each recorded path and everything below a folder
+grant. It adds nothing and restores no snapshot, and it skips and names a
+record an account forged. The second takes the sandbox root entries back (see
+[Scope](#scope)). An object either cannot change names its path and fails the
+removal. Run `icacls C:\` before and after to see the root entries
+go. Once the removal commits, `openabstractions service remove-sandboxes
+--records` deletes `%ProgramData%\abstraction\sandbox` as LocalSystem,
+following no link, and names each object it cannot delete in
+`installer-actions.txt`. A failed or rolled-back removal keeps the folder for
+the next install's repair. Each account's AppContainer profiles stay with that
+account until its own removal.
+
+Before Windows Installer creates its folders, a machine install runs
+`openabstractions service repair-machine-folder` as LocalSystem. Any account
+can create `%ProgramData%\abstraction` first and own it. The command moves
+such a folder, or a link or file in its place, aside as itself to
+`abstraction.untrusted-<time>` and creates a new folder that Administrators
+own, with the installer's access list. A handle the other account kept open
+then names the moved folder. An administrator's folder keeps its place: it
+gets the installer's access list, and each child no administrator owns is
+moved aside the same way. A child that cannot be moved fails the install. The
+command deletes nothing, follows no link and names each change in
+`installer-actions.txt`.
 
 A sandboxed session takes its own grants back at exit. A session that crashed
 and was never opened again leaves its manifest in the account's runtime state
-(`apps\<app>\sandbox.json`). Before the program goes, a real removal runs
-`openabstractions service remove-sandboxes` as the removing account. That
-command removes each leftover sandbox using its manifest's recorded access
-lists: the file grants, the attribute entries on the account's own folders
-and the profile. A sandbox a session still runs in is left for that session
-to remove. Other accounts' leftovers stay until each account runs the same
-command. The command refuses an elevated token. A manifest is data in the
-account's own folder, and a forged folder entry would make the revoke
-re-propagate through a tree of the forger's choosing with administrator
-rights. An elevated removal, a machine install's included, therefore leaves
-the leftovers; run `openabstractions service remove-sandboxes` unelevated
-before it.
+(`apps\<app>\sandbox.json` or `boxes\<app>\<workspace id>\sandbox.json`).
+Before the program goes, a real removal runs `openabstractions service
+remove-sandboxes` as the removing account. That command removes each leftover
+sandbox using its manifest's recorded access lists: the file grants, the
+attribute entries on the account's own folders and the profile. A sandbox a
+session still runs in is left for that session to remove. A manifest whose
+snapshots cannot be restored is narrowed instead: every entry naming its
+container goes. Only a sandbox whose entries remain fails the removal. The command refuses an elevated token with one line: a manifest is
+data in the account's own folder, and restoring its snapshots with
+administrator rights would let a forged one set any access list. Under a
+machine removal the all-account sweep above takes every account's grants back
+instead, narrowing only.
 
 ## Upgrade
 
@@ -464,10 +514,11 @@ other applications. It stays on (`MSIRESTARTMANAGERCONTROL=0`,
 (`service begin-upgrade`), registers its release at commit (`service
 end-upgrade`) and registers the rollback activation (`service start --related`
 per-user, `service start --machine` for everyone). While the exclusion is held,
-`start`, `serve supervisor` and SDK activation of the folders being replaced exit 3.
-The Panel and the presenter started from those folders exit 3 too, before they
-open anything, so a copy started after the early stop never reappears in
-Windows' files-in-use question.
+`start`, `serve supervisor` and `service upgrade-check` from the folders being
+replaced exit 1 and name the upgrade exclusion, and SDK activation reports an
+upgrade in progress. The Panel and the presenter started from those folders exit
+3 before they open anything, so a copy started after the early stop never
+reappears in Windows' files-in-use question.
 The rollback activation releases the record and runs the previous version's own
 activation: `jobdw.exe start --runtime` for 0.1.6 and 0.1.7,
 `openabstractionsw.exe start` from 0.2.0, and `sc start` of stopped per-session

@@ -19,15 +19,18 @@ struct OA_BUNDLE_CORE_FEATURE { LPCWSTR id; BOOL defaultLocal; };
 #define OA_SETUP_ELEVATED L"OaSetupElevated"
 const WORD OA_FINISH_BUTTON_ID = 0x4001;
 const WORD OA_OPEN_CHECKBOX_ID = 0x4002;
+// The Install page can show maintenance even if Burn dropped bundle registration.
+#define OA_CORE_INSTALLED L"OaCoreInstalled"
+#define OA_REPAIR_INSTALLED_BUTTON L"OaRepairInstalledButton"
+const WORD OA_REPAIR_INSTALLED_BUTTON_ID = 0x4003;
 
-// Core features every installation carries (Level 1 in abstraction.wxs):
-// picture adapters that start nothing and offer no model until Setup's
-// approved plan installs their engine, and the MCP gateway an assistant starts. Setup
-// never adds a feature later, so each install, upgrade and modify plans them
-// local, including over a related core that had them absent.
+// Core features every installation carries (Level 1 in abstraction.wxs): the
+// MCP gateway an assistant starts. Setup never adds a feature later, so each
+// install, upgrade and modify plans it local, including over a related core
+// that had it absent. Picture engines install from their own installers.
 inline BOOL OaBundleCoreFeatureAlways(LPCWSTR id)
 {
-    static const LPCWSTR always[] = {L"McpGateway", L"LemonadeImage", L"PyTorchImage"};
+    static const LPCWSTR always[] = {L"McpGateway"};
     for (SIZE_T i = 0; id && i < sizeof(always) / sizeof(always[0]); ++i)
         if (!wcscmp(id, always[i])) return TRUE;
     return FALSE;

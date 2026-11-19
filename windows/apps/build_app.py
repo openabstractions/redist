@@ -188,6 +188,13 @@ def main(argv: list[str] | None = None) -> int:
         print("FAIL ", error)
         return 1
     msi = out / f"{args.app_id}-{args.version}.msi"
+    sys.path.insert(0, str(HERE.parent))
+    from wix_paths import refuse_long_staged_paths  # noqa: PLC0415
+    try:
+        refuse_long_staged_paths(out, payload, msi)
+    except ValueError as error:
+        print("FAIL ", error)
+        return 1
     command = [args.wix, "build", "-arch", "x64",
                "-d", f"AppId={args.app_id}", "-d", f"AppTitle={args.title}", "-d", f"Publisher={args.publisher}",
                "-d", f"Version={args.version}", "-d", f"UpgradeCode={upgrade_code(args.app_id)}",

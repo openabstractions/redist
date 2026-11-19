@@ -8,8 +8,8 @@ the Node addon built on that platform, at the runtime's version. This script
 assembles that package from a built library and addon, then packs it beside
 `@openabstractions/ipc`, `@openabstractions/facade`,
 `@openabstractions/inference`, `@openabstractions/asks`, `@openabstractions/logging`, `@openabstractions/rights`,
-`@openabstractions/router`,
-`@openabstractions/storage-content` and `@openabstractions/opencode`.
+`@openabstractions/router`, `@openabstractions/storage-content` and the other
+SDK packages npm.tsv names.
 
 No arguments prints this help. Nothing here reaches the network, and nothing
 here publishes: `npm publish` needs the owner's organization and consent.
@@ -20,17 +20,13 @@ here publishes: `npm publish` needs the owner's organization and consent.
 Versions come from --version alone. The package.json files in source keep
 0.0.0, and every @openabstractions dependency of a packed package is rewritten
 to the packed version. A tarball missing a file its package.json names is
-refused by name. A package with a package-lock.json (the OpenCode adopter)
-gets npm-shrinkwrap.json from its own shrinkwrap.js before packing; npm pack
-runs with --ignore-scripts, and the packed shrinkwrap must name the packed
-version and exactly the lock's packages. The closing lines print the registry
-checks to run after the owner publishes.
+refused by name. npm pack runs with --ignore-scripts.
 """
 import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import struct
@@ -40,6 +36,7 @@ import tarfile
 import tempfile
 from windows_native import NativeDependencyError, validate_portable_windows_dll
 from file_boundary import extended_path, owned_temporary_tree
+from git_env import source_git_environment
 
 ROOT = Path(__file__).resolve().parent.parent
 ADDON_FILE = "oa_ipc_node.node"
@@ -69,14 +66,28 @@ SOURCES = {
     "rights": "openabstractions-flat/abstraction-rights/javascript",
     "router": "openabstractions-flat/abstraction-router/javascript",
     "storage": "openabstractions-flat/abstraction-storage/javascript",
-    "opencode": "adopters/opencode",
     "config": "openabstractions-flat/abstraction-config/javascript",
     "credentials": "openabstractions-flat/abstraction-credentials/javascript",
     "download": "openabstractions-flat/abstraction-download/javascript",
     "job": "openabstractions-flat/abstraction-job/javascript",
     "model": "openabstractions-flat/abstraction-model/javascript",
     "resource": "openabstractions-flat/abstraction-resource/javascript",
+    "provider-engine": "openabstractions-flat/abstraction-provider-kit/javascript",
 }
+
+
+def ships_provider_engine(version):
+    match = VERSION.fullmatch(version)
+    if not match:
+        raise Refused("--version must be MAJOR.MINOR.PATCH with an optional prerelease suffix")
+    return tuple(map(int, match.groups()[:3])) >= (0, 9, 0)
+
+
+def release_sources(version):
+    include_engine = ships_provider_engine(version)
+    return {name: path for name, path in SOURCES.items() if include_engine or name != 'provider-engine'}
+
+
 PLATFORM_README = """# OpenAbstractions native IPC client for {identity}
 
 The shared C ABI library and the Node addon `@openabstractions/ipc` loads on
@@ -182,6 +193,94 @@ def validate_source_roster(packages, manifest, generated_packages=()):
         if extra:
             details.append("rows not assembled here: " + ", ".join(extra))
         raise Refused(f"{manifest}: JavaScript source roster mismatch ({'; '.join(details)})")
+
+
+DEPENDENCY_FIELDS = ("dependencies", "optionalDependencies", "peerDependencies")
+
+
+def sdk_dependency_closure(root, packages, generated, platform):
+    """Reachable OA packages for one platform, seeded by the adopter's lock root."""
+    selected = set()
+    pending = [root]
+    while pending:
+        package = pending.pop()
+        for field in DEPENDENCY_FIELDS:
+            dependencies = package.get(field, {})
+            if not isinstance(dependencies, dict) or any(not isinstance(value, str) for value in dependencies.values()):
+                raise Refused(f"{package['name']} has invalid {field} in the preview SDK set")
+            for name in dependencies:
+                if not name.startswith('@openabstractions/'):
+                    continue
+                if name in generated:
+                    if not name.endswith('-' + platform):
+                        if field == 'optionalDependencies':
+                            continue
+                        raise Refused(f"{package['name']} requires {name} on {platform}")
+                elif name not in packages:
+                    raise Refused(f"{package['name']} declares {name}, which is absent from the preview SDK set")
+                elif name not in selected:
+                    pending.append(packages[name])
+                selected.add(name)
+    return selected
+
+
+def preview_lock_root(checkout, lock_path):
+    """Read the selected commit's adopter inputs, even after its worktree was pruned."""
+    lock_file = PurePosixPath(lock_path)
+    if (lock_file.name != 'package-lock.json' or lock_file.as_posix() != lock_path
+            or lock_file.is_absolute() or '..' in lock_file.parts or re.search(r'[:\\]', lock_path)):
+        raise Refused('preview npm lock must name a repository-relative package-lock.json')
+
+    def tracked_json(path):
+        try:
+            environment = dict(source_git_environment(), GIT_NO_REPLACE_OBJECTS='1')
+            result = subprocess.run(['git', 'show', 'HEAD:' + path.as_posix()], cwd=checkout, env=environment,
+                                    capture_output=True, timeout=15, check=True)
+            document = json.loads(result.stdout)
+            if not isinstance(document, dict):
+                raise ValueError('JSON document must be an object')
+            return document
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise Refused(f'cannot read preview npm input {path} from the selected commit') from error
+
+    lock = tracked_json(lock_file)
+    manifest = tracked_json(lock_file.with_name('package.json'))
+    entries = lock.get('packages')
+    root = entries.get('') if isinstance(entries, dict) else None
+    if (lock.get('lockfileVersion') != 3 or not isinstance(root, dict)
+            or not root.get('name') or not root.get('version')
+            or lock.get('name') != root['name'] or lock.get('version') != root['version']
+            or any(root.get(field) != manifest.get(field) for field in ('name', 'version', *DEPENDENCY_FIELDS))):
+        raise Refused('preview npm lock root differs from its source package manifest')
+    return root
+
+
+def package_plan(args, identity):
+    lock_path = args.preview_npm_lock
+    if lock_path and (args.npm_manifest or any(getattr(args, name.replace('-', '_')) for name in SOURCES)):
+        raise Refused('preview npm lock requires the private checkout and its default npm sources')
+    sources = {name: Path(getattr(args, name.replace('-', '_')) or ROOT / path).resolve()
+               for name, path in release_sources(args.version).items()}
+    for name, path in sources.items():
+        if not (path / 'package.json').is_file():
+            raise Refused(f'no {name} package at {path}')
+    packages = {name: read_package(path) for name, path in sources.items()}
+    generated = generated_package_names(sources['ipc'])
+    if lock_path:
+        by_name = {data['name']: data for data in packages.values()}
+        if len(by_name) != len(packages):
+            raise Refused('duplicate npm names in preview SDK sources')
+        selected = sdk_dependency_closure(preview_lock_root(ROOT, lock_path), by_name, generated, identity)
+        sources = {name: path for name, path in sources.items() if packages[name]['name'] in selected}
+        packages = {name: packages[name] for name in sources}
+        return sources, packages, selected
+
+    manifest = Path(args.npm_manifest).resolve() if args.npm_manifest else next(
+        (path for path in (ROOT / 'npm.tsv', ROOT / 'research/org-edits/redist/npm.tsv') if path.is_file()),
+        ROOT / 'npm.tsv',
+    )
+    validate_source_roster(packages, manifest, generated)
+    return sources, packages, None
 
 
 def write_package(directory, data):
@@ -323,44 +422,6 @@ def stage_source(stage, name, source, version, license_file):
     return directory
 
 
-def write_shrinkwrap(directory):
-    """npm-shrinkwrap.json in a staged package that has a lock, written by its own shrinkwrap.js.
-
-    npm never packs a package-lock.json and ignores one inside a dependency, so a
-    published package pins its third-party closure only as npm-shrinkwrap.json.
-    The generator refuses a lock entry without sha512 integrity. Returns True when
-    the package carries a shrinkwrap."""
-    if not (directory / "package-lock.json").is_file():
-        return False
-    if not (directory / "shrinkwrap.js").is_file():
-        raise Refused(f"{read_package(directory)['name']} has a package-lock.json and no shrinkwrap.js to publish it")
-    result = subprocess.run(["node", "shrinkwrap.js"], cwd=directory, capture_output=True, text=True)
-    if result.returncode != 0:
-        raise Refused(f"{read_package(directory)['name']}: {result.stderr.strip() or result.stdout.strip()}")
-    return True
-
-
-def verify_shrinkwrap(name, tarball, directory):
-    """The packed npm-shrinkwrap.json names the packed version and exactly the staged lock's packages."""
-    data = read_package(directory)
-    lock = json.loads((directory / "package-lock.json").read_text(encoding="utf-8"))
-    with tarfile.open(tarball, "r:gz") as archive:
-        try:
-            member = archive.extractfile("package/npm-shrinkwrap.json")
-        except KeyError:
-            member = None
-        if member is None:
-            raise Refused(f"{name}: {tarball.name} carries no npm-shrinkwrap.json")
-        wrap = json.load(member)
-    if wrap.get("version") != data["version"] or wrap.get("packages", {}).get("", {}).get("version") != data["version"]:
-        raise Refused(f"{name}: npm-shrinkwrap.json names version {wrap.get('version')}, the package {data['version']}")
-    packed = {key: value for key, value in wrap.get("packages", {}).items() if key}
-    locked = {key: value for key, value in lock.get("packages", {}).items() if key}
-    if packed != locked:
-        differ = sorted(set(packed) ^ set(locked)) or sorted(k for k in packed if packed[k] != locked[k])
-        raise Refused(f"{name}: npm-shrinkwrap.json differs from package-lock.json at " + ", ".join(differ[:5]))
-
-
 def required_entries(directory):
     """Every path a tarball must carry: package.json, LICENSE, README and each `files` entry."""
     data = read_package(directory)
@@ -441,20 +502,24 @@ def pack(directory, output, environment=None):
     return output / json.loads(result.stdout)[0]["filename"]
 
 
-def test_opencode_package(directory, environment=None):
-    """Check the declared dependency and server-hook contract before offline packing."""
-    smoke = subprocess.run(
-        ["node", "--no-global-search-paths", "--input-type=module", "-e",
-         """const {tool}=await import('@opencode-ai/plugin');
-if(typeof tool!=='function'||typeof tool.schema?.object!=='function') process.exit(1);
-const {default:{server:plugin}}=await import('@openabstractions/opencode/server');
-const hooks=await plugin({client:{app:{log:async()=>{}}}}, {tools:{selection_policy:true}});
-if(typeof hooks.config!=='function'||typeof hooks.tool.oa_selection_manage.execute!=='function') process.exit(2);"""],
-        cwd=directory, capture_output=True, text=True, env=environment,
-    )
-    if smoke.returncode != 0:
-        details = smoke.stderr.strip() or smoke.stdout.strip()
-        raise Refused(f"OpenCode adopter declared dependency smoke failed in {directory}: {details}")
+def pack_sources(version, output, root=ROOT, environment=None):
+    """npm pack every source package at version into output; [(name, tarball, listing)].
+
+    The platform packages need built binaries and are left out. npm pack runs offline and
+    needs no registry login."""
+    sources = {name: Path(root) / path for name, path in release_sources(version).items()}
+    packages = {name: read_package(path) for name, path in sources.items()}
+    manifest = next((path for path in (Path(root) / "npm.tsv", Path(root) / "research/org-edits/redist/npm.tsv")
+                     if path.is_file()), Path(root) / "npm.tsv")
+    validate_source_roster(packages, manifest, generated_package_names(sources["ipc"]))
+    packed = []
+    with owned_temporary_tree(prefix='oa-npm-', parent=Path(tempfile.gettempdir())) as temporary:
+        for name, source in sources.items():
+            directory = stage_source(Path(temporary), name, source, version, Path(root) / "LICENSE")
+            package, required = required_entries(directory)
+            tarball = pack(directory, Path(output).resolve(), environment)
+            packed.append((package, tarball, verify(package, tarball, required)))
+    return packed
 
 
 def contents(tarball):
@@ -502,106 +567,7 @@ def npm_bundled_modules(*, environment):
     return modules
 
 
-def npm_content_cache(cache, *, environment):
-    """Use npm's own configured-cache to pacote-cache projection."""
-    definitions = npm_bundled_modules(environment=environment) / '@npmcli/config/lib/definitions'
-    result = subprocess.run(['node', '-e',
-        "console.log(require(process.argv[1]).flatten({cache:process.argv[2]}).cache)",
-        str(definitions), str(cache)], env=environment, check=True, capture_output=True, text=True)
-    return Path(result.stdout.strip())
-
-
-def verify_cached_archives(cache, packages, *, environment):
-    """npm's own content-addressed cache reader verifies each locked integrity."""
-    cacache = npm_bundled_modules(environment=environment) / 'cacache'
-    if not cacache.is_dir():
-        raise ValueError('npm content-cache verifier is absent')
-    script = """const fs=require('fs');const c=require(process.argv[1]);
-const rows=JSON.parse(fs.readFileSync(0,'utf8'));
-Promise.all(Object.values(rows).map(x=>c.get.byDigest(process.argv[2],x.integrity))).catch(e=>{console.error(e.message);process.exitCode=1});"""
-    effective_cache = npm_content_cache(cache, environment=environment)
-    result = subprocess.run(['node', '-e', script, str(cacache), str(effective_cache)],
-                            input=json.dumps(packages), text=True, capture_output=True, env=environment)
-    if result.returncode:
-        raise ValueError('locked dependency cache is incomplete or corrupt: ' + result.stderr.strip())
-
-
-def copy_dependency_cache(bundle, destination, packages, *, environment):
-    """Admit the exact lock-bound cache before any receiving npm install."""
-    bundle = Path(bundle)
-    filesystem = extended_path(bundle)
-    receipt = json.loads((filesystem / 'receipt.json').read_text(encoding='utf-8'))
-    source = filesystem / 'source'
-    if source.is_symlink() or source.is_junction():
-        raise ValueError('dependency cache source is linked')
-    for name, key in (('package.json', 'manifest_sha256'), ('package-lock.json', 'lock_sha256'), ('shrinkwrap.js', 'validator_sha256')):
-        if (source / name).is_symlink() or (source / name).is_junction():
-            raise ValueError('dependency cache source is linked')
-        if hashlib.sha256((source / name).read_bytes()).hexdigest() != receipt[key]:
-            raise ValueError('dependency cache source binding differs')
-    lock = json.loads((source / 'package-lock.json').read_text(encoding='utf-8'))
-    if {key: value for key, value in lock['packages'].items() if key} != packages:
-        raise ValueError('dependency cache source lock differs')
-    if packages != receipt['packages'] or cache_files(bundle / 'cache') != receipt['files']:
-        raise ValueError('dependency cache lock or byte inventory differs')
-    verify_cached_archives(bundle / 'cache', packages, environment=environment)
-    shutil.copytree(extended_path(bundle / 'cache'), extended_path(destination))
-    if cache_files(destination) != receipt['files']:
-        raise ValueError('copied dependency cache differs')
-    verify_cached_archives(destination, packages, environment=environment)
-
-
-def external_lock_identities(packages, own_versions=None):
-    """Compare npm's resolved package identities; placement may be duplicated."""
-    result = set()
-    own_versions = own_versions or {}
-    for location, entry in packages.items():
-        if not location:
-            continue
-        if not location.startswith('node_modules/') or entry.get('link'):
-            raise Refused('offline resolver returned an unsupported package location')
-        name = location.rsplit('node_modules/', 1)[-1]
-        if name.startswith('@openabstractions/'):
-            if name not in own_versions or entry.get('version') != own_versions[name]:
-                raise Refused('offline resolver changed a local archive identity: ' + name)
-            continue
-        version, integrity = entry.get('version'), entry.get('integrity')
-        if not isinstance(version, str) or not isinstance(integrity, str):
-            raise Refused('offline resolver omitted an external version or integrity')
-        result.add((name, version, integrity))
-    return result
-
-
-def resolve_packed_dependencies(packed, target, environment, packages):
-    """Constrain npm's normal offline resolver to the complete frozen closure."""
-    dependencies, optional, own_versions = {}, {}, {}
-    for name, path, _ in packed:
-        dependencies[name] = 'file:' + path.resolve().as_posix()
-        with tarfile.open(path, 'r:gz') as archive:
-            own_versions[name] = json.load(archive.extractfile('package/package.json'))['version']
-    for location, entry in packages.items():
-        if location.count('node_modules/') == 1:
-            name = location.removeprefix('node_modules/')
-            (optional if entry.get('optional') else dependencies)[name] = entry['version']
-    write_package(target, {'name':'oa-owned-packed-receiving', 'version':'0.0.0', 'private':True,
-                           'dependencies':dependencies, 'optionalDependencies':optional})
-    # cwd already selects this project. npm 10 on Windows treats a repeated
-    # --prefix as an implicit local install and adds the project as a self-link.
-    result = subprocess.run(['npm', 'install', '--package-lock-only', '--offline', '--ignore-scripts',
-                             '--no-audit', '--no-fund'],
-                            cwd=target, env=environment, capture_output=True, text=True, shell=os.name == 'nt')
-    if result.returncode:
-        raise Refused('offline locked dependency resolution failed: ' + (result.stderr.strip() or result.stdout.strip()))
-    resolved = json.loads((target / 'package-lock.json').read_text(encoding='utf-8'))
-    expected = external_lock_identities(packages)
-    actual = external_lock_identities(resolved['packages'], own_versions)
-    if actual != expected:
-        raise Refused('offline external dependency closure differs from the frozen lock: '
-                      + str(len(expected - actual)) + ' missing, ' + str(len(actual - expected)) + ' extra')
-    return own_versions
-
-
-def test_packed_packages(packed, identity, dependency_cache=None):
+def test_packed_packages(packed, identity):
     """Install this exact archive set offline, then import its declared APIs."""
     pins = {str(path): digest(path) for _, path, _ in packed}
     ipc_payload = '@openabstractions/ipc-' + identity
@@ -653,34 +619,12 @@ def test_packed_packages(packed, identity, dependency_cache=None):
             npm_config_userconfig=str(target / 'user.npmrc'),
             npm_config_globalconfig=str(target / 'global.npmrc'),
             npm_config_cache=str(target / 'npm-cache'), npm_config_update_notifier='false')
-        if dependency_cache is not None:
-            opencode = [path for name, path, _ in receiving if name == '@openabstractions/opencode']
-            if len(opencode) != 1:
-                raise Refused('dependency cache requires the packed OpenCode lock')
-            with tarfile.open(opencode[0], 'r:gz') as archive:
-                wrap = json.load(archive.extractfile('package/npm-shrinkwrap.json'))
-            packages = {key: value for key, value in wrap['packages'].items() if key}
-            try:
-                copy_dependency_cache(
-                    Path(dependency_cache), target / 'npm-cache', packages, environment=environment)
-            except (OSError, ValueError, KeyError) as error:
-                raise Refused('dependency cache admission failed: ' + str(error)) from error
-            own_versions = resolve_packed_dependencies(receiving, target, environment, packages)
-            admitted_root = {name:(target / name).read_bytes() for name in ('package.json','package-lock.json')}
-        install_args = (['npm', 'install', '--offline', '--ignore-scripts', '--no-save', '--no-audit', '--no-fund']
-                        if dependency_cache is not None else
-                        ['npm', 'install', '--offline', '--ignore-scripts', '--no-audit', '--no-fund',
-                         '--no-package-lock', '--prefix', str(target), *(str(path) for _, path, _ in receiving)])
-        install = subprocess.run(install_args, cwd=target, env=environment,
-            capture_output=True, text=True, shell=os.name == 'nt')
+        install = subprocess.run(['npm', 'install', '--offline', '--ignore-scripts', '--no-audit', '--no-fund',
+                                  '--no-package-lock', '--prefix', str(target), *(str(path) for _, path, _ in receiving)],
+                                 cwd=target, env=environment, capture_output=True, text=True,
+                                 shell=os.name == 'nt')
         if install.returncode:
             raise Refused('packed package set does not install offline: ' + (install.stderr.strip() or install.stdout.strip()))
-        if dependency_cache is not None:
-            if any((target / name).read_bytes() != value for name, value in admitted_root.items()):
-                raise Refused('offline installation changed the admitted root manifest or lock')
-            installed_lock = json.loads((target / 'package-lock.json').read_text(encoding='utf-8'))
-            if external_lock_identities(installed_lock['packages'], own_versions) != external_lock_identities(packages):
-                raise Refused('offline installation changed the frozen external closure')
         script = '''import {createRequire} from 'node:module';
 import {dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -710,7 +654,7 @@ if(nativePath) {
  if(require.cache[nativePath]) throw Error('AppModel module import loaded native code eagerly');
  const app=createAppModel({instance:'offline-package-receiving'});
  try {
-  if(!require.cache[nativePath] || require(nativeName).abiVersion()!==2) throw Error('AppModel did not load its declared ABI2 package');
+  if(!require.cache[nativePath] || require(nativeName).abiVersion()!==3) throw Error('AppModel did not load its declared ABI3 package');
   app.kind({name:'item',schema:{type:'object'}});
   const context=app.context({context:'owned-fixture',read:()=>({entities:[],collections:{}})});
   if(!context.ref.epoch || !context.revision) throw Error('native context receiving failed');
@@ -769,10 +713,6 @@ catch(error) { if(!error.message.startsWith('AppModel native component unavailab
             finally:
                 native_manifest.write_bytes(original_native)
                 old_abi.unlink()
-        if '@openabstractions/opencode' in names:
-            # The mandatory smoke receives the actual installed archive and
-            # frozen closure, with no ambient source dependency prerequisite.
-            test_opencode_package(target, environment=environment)
         if any(digest(copy) != pins[str(path)] for (_, copy, _), (_, path, _) in zip(receiving, packed)):
             raise Refused('packed import copies changed')
     if pins != {str(path): digest(path) for _, path, _ in packed}:
@@ -858,29 +798,22 @@ def digest(path):
 
 
 def run(args):
-    if not VERSION.match(args.version):
-        raise Refused("--version must be MAJOR.MINOR.PATCH with an optional prerelease suffix")
-    sources = {name: Path(getattr(args, name) or ROOT / path).resolve()
-               for name, path in SOURCES.items()}
-    for name, path in sources.items():
-        if not (path / "package.json").is_file():
-            raise Refused(f"no {name} package at {path}")
-    manifest = Path(args.npm_manifest).resolve() if args.npm_manifest else next(
-        (path for path in (ROOT / "npm.tsv", ROOT / "research/org-edits/redist/npm.tsv") if path.is_file()),
-        ROOT / "npm.tsv",
-    )
-    package_data = {name: read_package(path) for name, path in sources.items()}
-    table = platform_libraries(sources["ipc"])
-    generated_packages = generated_package_names(sources["ipc"])
-    validate_source_roster(package_data, manifest, generated_packages)
     identity = args.platform or host_platform()
+    facade_inputs = (getattr(args, "facade_library", None), getattr(args, "facade_addon", None))
+    sources, package_data, selected = package_plan(args, identity)
+    if any(facade_inputs) and not all(facade_inputs):
+        raise Refused("facade native packaging requires both --facade-library and --facade-addon")
+    platform_names = {f"@openabstractions/ipc-{identity}"}
+    if all(facade_inputs):
+        platform_names.add(FACADE_NATIVE["prefix"] + identity)
+    expected = {data['name'] for data in package_data.values()} | platform_names
+    if selected is not None and selected != expected:
+        raise Refused('preview npm lock closure differs from the available native SDK package set')
+    table = platform_libraries(sources["ipc"])
     if identity not in table:
         raise Refused(f"{identity} has no qualified platform package; "
                       "the connectors name " + ", ".join(sorted(table)))
     receiving_platform = host_platform() if args.platform else identity
-    facade_inputs = (getattr(args, "facade_library", None), getattr(args, "facade_addon", None))
-    if any(facade_inputs) and not all(facade_inputs):
-        raise Refused("facade native packaging requires both --facade-library and --facade-addon")
     facade_native = None
     facade_pins = {}
     if all(facade_inputs):
@@ -921,31 +854,28 @@ def run(args):
             staged.append(assemble_facade_native(stage, identity, *facade_native,
                           args.version, license_file, read_package(sources["facade"])["homepage"]))
         staged += [stage_source(stage, name, sources[name], args.version, license_file)
-                   for name in SOURCES]
-        shrinkwrapped = []
+                   for name in sources]
         for directory in staged:
-            wrapped = write_shrinkwrap(directory)
             name, required = required_entries(directory)
             tarball = pack(directory, output)
             packed.append((name, tarball, verify(name, tarball, required)))
             if name.startswith(FACADE_NATIVE["prefix"]):
                 verify_facade_native(tarball, directory)
-            if wrapped:
-                verify_shrinkwrap(name, tarball, directory)
-                shrinkwrapped.append(name)
 
-    expected = {data["name"] for data in package_data.values()} | {f"@openabstractions/ipc-{identity}"}
-    if facade_native:
-        expected.add(FACADE_NATIVE["prefix"] + identity)
     actual = [name for name, _, _ in packed]
     if len(actual) != len(set(actual)) or set(actual) != expected:
         raise Refused("packed package roster differs from the pinned source packages and selected IPC platform")
     if identity == receiving_platform:
-        test_packed_packages(packed, identity, getattr(args, 'dependency_cache', None))
+        test_packed_packages(packed, identity)
     else:
         print('packed import not run for incompatible host platform: ' + identity)
     if facade_pins != {path: (path.stat().st_size, digest(path)) for path in facade_pins}:
         raise Refused("facade native producer inputs changed during packing")
+    if selected is not None:
+        receipt = {'schema': 1, 'version': args.version, 'packages': {
+            name: {'file': tarball.name, 'sha256': digest(tarball), 'bytes': tarball.stat().st_size}
+            for name, tarball, _ in packed}}
+        (output / 'preview-sdk.json').write_text(json.dumps(receipt, sort_keys=True) + '\n', encoding='utf-8')
 
     for name, tarball, carried in packed:
         print(f"\n{name} {args.version}")
@@ -953,15 +883,7 @@ def run(args):
         for path in carried:
             print(f"    {path}")
     print(f"\n{len(packed)} tarballs in {output}. Nothing was published.")
-    print(post_publication_checks(shrinkwrapped, args.version))
     return 0
-
-
-def post_publication_checks(shrinkwrapped, version):
-    """The checks to run against the registry once the owner has published these tarballs."""
-    lines = ["After publication, each of these must print true:"]
-    lines += [f"  npm view {name}@{version} _hasShrinkwrap" for name in shrinkwrapped]
-    return "\n".join(lines) if shrinkwrapped else "After publication: no package carries a shrinkwrap to check."
 
 
 def parser():
@@ -972,9 +894,10 @@ def parser():
     p.add_argument("--addon", metavar="PATH", help=f"the built {ADDON_FILE} for this platform")
     p.add_argument("--facade-library", metavar="PATH", help="the same-source qualified AppModel shared C ABI library")
     p.add_argument("--facade-addon", metavar="PATH", help="the same-source qualified oa_appmodel_node.node; requires --facade-library")
-    p.add_argument("--dependency-cache", metavar="DIR", help="explicit lock-bound test cache prepared by the OpenCode dependency owner")
     p.add_argument("--platform", metavar="OS-CPU",
                    help="the platform package to assemble; default: this host")
+    p.add_argument('--preview-npm-lock', metavar='REPO-PATH',
+                   help='pack the private preview SDK closure of this tracked package-lock.json')
     # A release job builds from separate repository checkouts rather than this
     # tree's layout. One script serves both routes, so it names its sources.
     for name, path in SOURCES.items():

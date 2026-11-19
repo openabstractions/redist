@@ -1,11 +1,12 @@
 # installer/posix — what a Linux or macOS user actually installs
 
-Three assets, built by the release workflow in `openabstractions/redist`:
+Package forms built by the `openabstractions/redist` release workflow.
 
 | asset | what it is |
 |---|---|
-| `abstraction-<version>-linux-amd64.tar.gz` | a tarball with `install.sh` |
-| `abstraction-<version>-linux-arm64.tar.gz` | the same, for aarch64 |
+| `openabstractions-<version>-linux-x64.tar.gz` | the Linux x64 tarball from 0.9.0 |
+| `abstraction-<version>-linux-amd64.tar.gz` | the previous Linux amd64 layout |
+| `abstraction-<version>-linux-arm64.tar.gz` | the previous Linux arm64 layout |
 | `abstraction-<version>-macos-universal.pkg` | one `pkg`, x86_64 and arm64 in one binary |
 
 Locally built installer packages are unsigned. The macOS assembler gives every
@@ -30,16 +31,28 @@ file-store packages leave the packages in 0.2.0
 
 ### Linux
 
+The 0.9.0 layout installs these paths. Previous Linux packages place their
+package files under `~/.local/share/abstraction` and omit the desktop entry.
+
 | what | where | feature |
 |---|---|---|
 | `openabstractions` | `~/.local/bin/` | service |
+| Panel program | `~/.local/bin/Abstraction Panel` | service |
+| Panel desktop entry | `~/.local/share/applications/com.openabstractions.Panel.desktop` | service |
+| Panel icon, 48, 128, 256 and 512 px | `~/.local/share/icons/hicolor/<N>x<N>/apps/com.openabstractions.Panel.png` | service |
 | shared runtime | `~/.config/systemd/user/abstraction-runtime.service` | service |
-| `USING.txt` | `~/.local/share/abstraction/dev/` | service |
-| `LICENSE` | `~/.local/share/abstraction/` | service |
-| the uninstaller, its lifecycle helper and the list it works from | `~/.local/share/abstraction/{uninstall.sh,lifecycle.sh,MANIFEST}` | service |
-| which feature puts each file there, and each one's default | `~/.local/share/abstraction/FEATURES` | service |
+| `USING.txt` | `~/.local/share/openabstractions/dev/` | service |
+| `LICENSE` | `~/.local/share/openabstractions/` | service |
+| the uninstaller, its lifecycle helper and manifest | `~/.local/share/openabstractions/{uninstall.sh,lifecycle.sh,MANIFEST}` | service |
+| which feature puts each file there, and each one's default | `~/.local/share/openabstractions/FEATURES` | service |
 | `inventoryd` and `declarations/local-stores.json` | `~/.local/bin/` | localstores |
 | `openabstractions-mcp` | `~/.local/bin/` | mcpgateway |
+
+When `XDG_DATA_HOME` names a canonical directory inside your home, the
+installer uses its `applications` directory for the desktop entry and its
+`icons/hicolor` directory for the Panel icons. The manifest records the
+desktop entry's location, and retries, upgrades and removal derive both from
+it.
 
 `./install.sh --help` lists the optional features this tarball carries and
 their defaults. `localstores` is installed unless `--without` names it,
@@ -63,14 +76,13 @@ selects a package and cannot select part of one:
 
 | choice | identifier | ticked when the list opens |
 |---|---|---|
+| Local model stores | `com.openabstractions.abstraction.localstores` | yes |
+| Model host | `com.openabstractions.abstraction.modelhost` | no |
 | MCP gateway | `com.openabstractions.abstraction.mcpgateway` | no |
 
-Native providers are not available on macOS: their caller check
-needs an XPC endpoint. The macOS package therefore carries neither the
-localstores nor the modelhost feature, and an upgrade's `postinstall`
-removes the `inventoryd`, `declarations/local-stores.json` and `modelhostd`
-a predecessor's `MANIFEST` lists. A `local-stores.json` the person edited is
-removed with them; copy it elsewhere before upgrading to keep the edits.
+A runtime on Mach services starts `inventoryd` and `modelhostd`, and each
+hands it an anonymous XPC endpoint (macOS ruling A4). An upgrade keeps the
+copies a predecessor's `MANIFEST` lists.
 
 `customize="allow"`: Install takes those defaults, Customize opens the list.
 The optional components install before the runtime's, whose `postinstall`
@@ -156,6 +168,12 @@ activation failure.
 
 ## Commands
 
+For signed Linux releases, `release/linux-signing.md` in `redist` gives the
+trusted source and commands for `install.sh --archive`.
+
+For historical packages and already unpacked development or QA payloads,
+run the installer directly:
+
     tar -xzf abstraction-0.2.0-linux-amd64.tar.gz
     cd abstraction-0.2.0-linux-amd64
     ./install.sh
@@ -168,9 +186,11 @@ prints the one line to add and says why it will not add it for you.
 
 ## Uninstall
 
-Removal on Linux, exactly:
+Removal for the current Linux layout runs this script.
 
-    ~/.local/share/abstraction/uninstall.sh
+    ~/.local/share/openabstractions/uninstall.sh
+
+For a previous Linux installation, run `~/.local/share/abstraction/uninstall.sh`.
 
 It stops a retired sweep timer and service if a predecessor left them loaded,
 then the runtime, before disabling registration. Each service has
@@ -178,6 +198,8 @@ then the runtime, before disabling registration. Each service has
 can force remaining cgroup members to exit. The uninstaller records the service
 result; a forced stop is reported separately from graceful completion. Manager
 commands have a 20-second external bound (plus a two-second kill margin).
+The current install and removal commands use `flock` from util-linux to
+hold an exclusive claim on the user home directory until they finish.
 `timeout` from coreutils is required. A failed stop, active service, or
 unavailable previously registered manager retains the payload and returns
 failure. Upgrade also stops existing units before replacing files. The candidate
@@ -186,13 +208,13 @@ the installer changes any payload file or the removal manifest. An incompatible
 store or busy participating host refuses the upgrade and preserves those files;
 the previously stopped services remain stopped for the operator to inspect. This
 check performs no migration. The runtime checks compatibility again when it takes
-ownership. After verified stops, removal deletes every path in `MANIFEST` and
-nothing else, removes every directory that is then empty up to your home
-directory, and prints what it deliberately leaves: the runtime state and cache,
+ownership. The current uninstaller removes package files with matching
+manifest hashes, prunes empty directories, and reports any modified files it
+retained. It preserves the runtime state and cache,
 `~/.abstraction`, a legacy job store an earlier release wrote, and
 `~/.config/abstraction`, the configuration.
 
-Removal on macOS, exactly the same command:
+Removal on macOS runs this script.
 
     ~/.local/share/abstraction/uninstall.sh
 

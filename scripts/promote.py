@@ -22,18 +22,22 @@ import tempfile
 import urllib.request
 import zipfile
 
-# Both the private source and public projection keep this dependency beside us.
-# Load that exact file even when this module is loaded through oa's file loader.
-_app_assets_spec = importlib.util.spec_from_file_location(
-    'oa_promotion_app_assets', Path(__file__).resolve().with_name('app_assets.py'))
-_app_assets = importlib.util.module_from_spec(_app_assets_spec)
-_app_assets_spec.loader.exec_module(_app_assets)
-MAX_RELEASE_ASSET_BYTES = _app_assets.MAX_RELEASE_ASSET_BYTES
-measured, roster, validate_release = _app_assets.measured, _app_assets.roster, _app_assets.validate_release
+MAX_RELEASE_ASSET_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def measured(open_file):
+    checksum = hashlib.sha256()
+    size = 0
+    with open_file() as source:
+        while chunk := source.read(1024 * 1024):
+            checksum.update(chunk)
+            size += len(chunk)
+    return size, checksum.hexdigest()
+
 
 REQUIRED_JOBS = {'candidate', 'windows-build', 'windows-native-build', 'windows-pe-sign',
                  'windows-runtime-build', 'windows-runtime-sign',
-                 'windows', 'windows-app-msi', 'windows-msi-sign', 'verify', 'linux',
+                 'windows', 'windows-msi-sign', 'verify', 'linux',
                  'linux-verify', 'macos', 'draft', 'bundle', 'windows-bundle-sign',
                  'windows-bundle-verify'}
 SETUP_ARTIFACT = 'setup-bundle-'
@@ -65,9 +69,11 @@ def final_release_facts(metadata, directory, names, setup_receipt):
         assets.append({'name': name, 'artifact': {'sha256': checksum, 'bytes': size}})
     signatures = {'result': 'pass', 'files': list(setup_receipt.get('signatures', {}).values()) +
                   [row['signature'] for row in setup_receipt.get('chain', []) if 'signature' in row]}
-    if 'catalog_opencode' in setup_receipt:
-        signatures['files'].append(setup_receipt['catalog_opencode']['signature'])
     return release_facts_owner().producer_record(metadata, assets, unsigned_platforms=['linux'], setup_signatures=signatures)
+
+
+def require_public_linux_signature(version, names):
+    release_facts_owner().require_public_linux_signature(version, names)
 
 
 def windows_signing_directory():
@@ -360,6 +366,7 @@ def local_release_identity(basis, release_id, *, fetch=api, allow_public=False):
     endpoint = f'https://uploads.github.com/{prefix}/releases/{release_id}/assets'
     if (release.get('id') != release_id or release.get('tag_name') != version
             or release.get('name') != version
+            or (basis.get('defer_product_tag') and release.get('target_commitish') != basis['commit'])
             or release.get('prerelease') is not False
             or (release.get('draft') is not True and not (allow_public and release.get('draft') is False))
             or release.get('body', '').replace('\r\n', '\n') != basis['body']
@@ -392,6 +399,7 @@ def local_release_readback(basis, release_id, *, fetch=api, read_asset=None):
 def local_release_draft(basis, state, save, mutate, *, fetch=api, lookup=optional_api, read_asset=None):
     """Advance only journaled create-only writes. None requires reconciliation."""
     version, commit = basis['version'], basis['commit']
+    require_public_linux_signature(version, basis['assets'])
     prefix = f'repos/{LOCAL_RELEASE_REPO}'
     if local_release_actor(fetch) != basis['actor']:
         raise ValueError('local release actor changed after admission')
@@ -405,27 +413,35 @@ def local_release_draft(basis, state, save, mutate, *, fetch=api, lookup=optiona
         state.pop('pending', None)
         save()
 
-    tag = local_release_tag(version, commit, lookup)
-    pending = state.get('pending', {})
-    if pending.get('kind') == 'tag':
-        if not tag:
-            return None
-        acknowledge(tag=commit)
-    elif 'tag' not in state:
-        if tag != basis['tag_present'] or local_release_list(version, fetch) is not None:
-            raise ValueError('local release tag or draft changed after admission')
-        if not tag:
-            begin('tag', commit=commit)
-            ref = f'refs/tags/{version}'
-            created = mutate(f'{prefix}/git/refs', {'ref': ref, 'sha': commit})
-            if (created.get('ref') != ref or created.get('object', {}).get('type') != 'commit'
-                    or created['object'].get('sha') != commit):
-                raise ValueError('local release create returned a different tag')
-            if not local_release_tag(version, commit, lookup):
+    def check_tag(expected):
+        if local_release_tag(version, commit, lookup) != expected:
+            raise ValueError('local release tag changed during draft preparation')
+
+    deferred = basis.get('defer_product_tag', False)
+    if deferred:
+        check_tag(False)
+    else:
+        tag = local_release_tag(version, commit, lookup)
+        pending = state.get('pending', {})
+        if pending.get('kind') == 'tag':
+            if not tag:
                 return None
-        acknowledge(tag=commit)
-    elif not tag or state['tag'] != commit:
-        raise ValueError('local release journaled tag differs')
+            acknowledge(tag=commit)
+        elif 'tag' not in state:
+            if tag != basis['tag_present'] or local_release_list(version, fetch) is not None:
+                raise ValueError('local release tag or draft changed after admission')
+            if not tag:
+                begin('tag', commit=commit)
+                ref = f'refs/tags/{version}'
+                created = mutate(f'{prefix}/git/refs', {'ref': ref, 'sha': commit})
+                if (created.get('ref') != ref or created.get('object', {}).get('type') != 'commit'
+                        or created['object'].get('sha') != commit):
+                    raise ValueError('local release create returned a different tag')
+                if not local_release_tag(version, commit, lookup):
+                    return None
+            acknowledge(tag=commit)
+        elif not tag or state['tag'] != commit:
+            raise ValueError('local release journaled tag differs')
 
     if state.get('pending', {}).get('kind') == 'draft':
         # A visible tag/body cannot replace the unacknowledged numeric ID.
@@ -433,8 +449,7 @@ def local_release_draft(basis, state, save, mutate, *, fetch=api, lookup=optiona
     if 'release_id' not in state:
         if local_release_list(version, fetch) is not None:
             raise ValueError('a release already exists for the selected tag')
-        if not local_release_tag(version, commit, lookup):
-            raise ValueError('local release tag disappeared before draft creation')
+        check_tag(not deferred)
         begin('draft', tag=version)
         created = mutate(f'{prefix}/releases', dict(tag_name=version, target_commitish=commit,
                          name=version, body=basis['body'], draft=True, prerelease=False))
@@ -466,7 +481,8 @@ def local_release_draft(basis, state, save, mutate, *, fetch=api, lookup=optiona
     for name, pin in basis['assets'].items():
         if name in assets:
             continue
-        if (not local_release_tag(version, commit, lookup) or read()[0] != assets):
+        check_tag(not deferred)
+        if read()[0] != assets:
             raise ValueError('local release changed before asset upload')
         begin('asset', name=name, sha256=pin['sha256'])
         uploaded = mutate(f'{endpoint}?name={name}', pin)
@@ -485,141 +501,6 @@ def local_release_draft(basis, state, save, mutate, *, fetch=api, lookup=optiona
         assets = observed
         acknowledge(assets=assets)
     return dict(release_id=state['release_id'], assets=assets)
-
-
-def publish_backend_data(row, files, source, *, fetch=api, lookup=optional_api, mutate=command, read_url=None):
-    """Publish the exact DATA parts of an already verified signed app producer.
-
-    The caller verifies the signed producer before this step; the unchanged
-    app-assets stage verifies the published DATA release afterwards.
-    """
-    from app_pair_receipt import (validate_backend_resource, validate_corresponding_source,
-                                 data_part_url, backend_data_release)
-
-    if row.get('id') != 'comfyui' or not _app_assets.multipart_row(row):
-        raise ValueError('backend DATA requires the multipart ComfyUI producer')
-    backend = validate_backend_resource(row['backend'])
-    offer = validate_corresponding_source(row['corresponding_source'])
-    location = backend['data_release']
-    expected_location = backend_data_release(backend['archive'])
-    tag = expected_location['tag']
-    if (location != expected_location
-            or offer['data_release'] != location or not re.fullmatch(r'[0-9a-f]{40}', source)):
-        raise ValueError('backend DATA differs from the source-selected release locator')
-    expected = {}
-    aliases = {}
-    for archive in (backend['archive'], backend['corresponding_source'], offer['archive']):
-        for part in archive['parts']:
-            name = part['name']
-            if name.casefold() in aliases and (aliases[name.casefold()] != name or expected[name] != part):
-                raise ValueError('backend DATA parts alias different identities')
-            aliases[name.casefold()] = name
-            expected[name] = part
-    if not isinstance(files, dict) or set(files) != set(expected):
-        raise ValueError('backend DATA local file roster differs')
-    for name, pin in expected.items():
-        path = Path(files[name]).absolute()
-        if path.name != name:
-            raise ValueError('backend DATA local part name differs')
-        assert_local_release_file(path, pin)
-    identity = dict(kind='comfyui-backend-data', backend=backend, corresponding_source=offer)
-    body = json.dumps(identity, sort_keys=True) + '\n'
-    title = tag
-    prefix = 'repos/' + LOCAL_RELEASE_REPO
-    releases = [item for item in pages(prefix + '/releases', None, fetch) if item.get('tag_name') == tag]
-    if len(releases) > 1:
-        raise ValueError('backend DATA release identity is ambiguous')
-    release = releases[0] if releases else None
-
-    def check_tag(commit):
-        current = lookup(prefix + '/git/ref/tags/' + tag)
-        if (not isinstance(current, dict) or current.get('ref') != 'refs/tags/' + tag
-                or current.get('object', {}).get('type') != 'commit'
-                or current['object'].get('sha') != commit):
-            raise ValueError('backend DATA tag differs from its original release commit')
-
-    def read(release_id, commit):
-        check_tag(commit)
-        current = fetch(prefix + '/releases/' + str(release_id))
-        endpoint = f'https://uploads.github.com/{prefix}/releases/{release_id}/assets'
-        if (not isinstance(current, dict) or current.get('id') != release_id
-                or current.get('tag_name') != tag or current.get('target_commitish') != commit
-                or current.get('name') != title or current.get('prerelease') is not True
-                or type(current.get('draft')) is not bool
-                or current.get('body', '').replace('\r\n', '\n') != body
-                or current.get('upload_url') != endpoint + '{?name,label}'):
-            raise ValueError('backend DATA release differs from its original content identity')
-        assets, ids = {}, set()
-        for asset in pages(prefix + f'/releases/{release_id}/assets', None, fetch):
-            name, asset_id = asset.get('name'), asset.get('id')
-            pin = expected.get(name)
-            if (pin is None or name in assets or type(asset_id) is not int or asset_id < 1 or asset_id in ids
-                    or asset.get('state') != 'uploaded' or asset.get('size') != pin['bytes']
-                    or asset.get('digest') != 'sha256:' + pin['sha256']
-                    or asset.get('browser_download_url') != data_part_url(location, name)):
-                raise ValueError('backend DATA release asset differs from the exact part roster')
-            assets[name] = asset_id
-            ids.add(asset_id)
-        return current, assets, endpoint
-
-    if release is None:
-        if lookup(prefix + '/git/ref/tags/' + tag) is not None:
-            raise ValueError('backend DATA tag already exists without its owned release')
-        created = json.loads(mutate(['api', '--method', 'POST', prefix + '/git/refs',
-                                     '-f', 'ref=refs/tags/' + tag, '-f', 'sha=' + source]))
-        if (created.get('ref') != 'refs/tags/' + tag or created.get('object', {}).get('type') != 'commit'
-                or created['object'].get('sha') != source):
-            raise ValueError('backend DATA tag creation returned a different identity')
-        check_tag(source)
-        release = owned_input_draft(LOCAL_RELEASE_REPO, tag, source, identity, title,
-                                    fetch=fetch, mutate=mutate)
-    commit = release.get('target_commitish')
-    release_id = release.get('id')
-    if (not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}', commit)
-            or type(release_id) is not int or release_id < 1):
-        raise ValueError('backend DATA release lacks its exact original commit and ID')
-    current, assets, endpoint = read(release_id, commit)
-    if not current['draft'] and set(assets) != set(expected):
-        raise ValueError('published backend DATA release omits required parts')
-    for name, pin in expected.items():
-        if name in assets:
-            continue
-        if read(release_id, commit)[:2] != (current, assets):
-            raise ValueError('backend DATA release changed before upload')
-        assert_local_release_file(Path(files[name]).absolute(), pin)
-        uploaded = json.loads(mutate(['api', '--method', 'POST', endpoint + '?name=' + name,
-                                     '-H', 'Content-Type: application/octet-stream',
-                                     '--input', str(Path(files[name]).absolute())], timeout=1200))
-        observed, next_assets, _ = read(release_id, commit)
-        if (set(next_assets) != set(assets) | {name}
-                or any(next_assets[key] != value for key, value in assets.items())
-                or next_assets.get(name) != uploaded.get('id') or observed['draft'] is not True):
-            raise ValueError('backend DATA upload readback differs')
-        current, assets = observed, next_assets
-    if current['draft']:
-        if read(release_id, commit)[:2] != (current, assets):
-            raise ValueError('backend DATA release changed before publication')
-        mutate(['api', '--method', 'PATCH', prefix + '/releases/' + str(release_id),
-                '-F', 'draft=false', '-F', 'prerelease=true', '-f', 'make_latest=false'])
-    final, final_assets, _ = read(release_id, commit)
-    if final['draft'] or final_assets != assets:
-        raise ValueError('backend DATA publication readback differs')
-    proof = _app_assets.verify_data_release(row, fetch)
-    if read_url is None:
-        from urllib.request import urlopen
-        read_url = lambda url: urlopen(url, timeout=120)
-    for name, part in expected.items():
-        with read_url(data_part_url(location, name)) as reader:
-            checksum=hashlib.sha256();size=0
-            while raw:=reader.read(1<<20):
-                size+=len(raw)
-                if size>part['bytes']:raise ValueError('published backend DATA URL exceeds its exact part size')
-                checksum.update(raw)
-            if (size,checksum.hexdigest())!=(part['bytes'],part['sha256']):
-                raise ValueError('published backend DATA URL bytes differ: '+name)
-    if _app_assets.verify_data_release(row, fetch)!=proof:
-        raise ValueError('backend DATA release changed during URL readback')
-    return dict(proof, parts=[dict(expected[name], url=data_part_url(location, name)) for name in sorted(expected)])
 
 
 def inspect(repo, run_id, fetch=api):
@@ -762,125 +643,7 @@ def public_asset_names(directory, assets, version):
     return sorted(names.get(name, name) for name in assets)
 
 
-def release_msis(version, path=None):
-    """The app ids whose MSIs release-msis.tsv publishes for version, or None without a row."""
-    if path is None:
-        path = Path(__file__).resolve().parent.parent / 'release-msis.tsv'
-        if not path.exists():  # private monorepo tests use the authored file before splitting
-            path = Path(__file__).resolve().parents[3] / 'research/org-edits/redist/release-msis.tsv'
-    rows = [line.split('\t') for line in Path(path).read_text(encoding='utf-8').splitlines()
-            if line.strip() and not line.startswith('>')]
-    if not rows or rows[0] != ['version', 'apps'] or any(len(row) != 2 for row in rows):
-        raise ValueError('release-msis.tsv needs version and apps columns')
-    selected = [set(apps.split()) for tag, apps in rows[1:] if tag == version]
-    return selected[0] if selected else None
-
-
-def setup_public_msis(owner, distribution, physical, version, apps=None):
-    """The app MSIs a release publishes: those release-msis.tsv names for the version, from the
-    Setup's app distribution chain; every app MSI of the physical chain for a version it does not name."""
-    apps = release_msis(version) if apps is None else apps
-    selected = physical if apps is None else distribution
-    found = {app['id']: Path(package['file']).name
-             for _, kind, package, app in owner.chain_packages(selected)
-             if app is not None and kind == 'MsiPackage' and (apps is None or app['id'] in apps)}
-    if apps is not None and set(found) != apps:
-        print('release-msis.tsv names apps this Setup does not carry, which stay unpublished: '
-              + ', '.join(sorted(apps - set(found))), file=sys.stderr)
-    return set(found.values())
-
-
-def setup_catalog_files(archive, receipt, version, run, *,
-                        producer_source=None, producer_run_id=None, producer_run_attempt=None):
-    """Bind the Catalog MSI, external chain MSIs and private inventory."""
-    producer = (producer_source, producer_run_id, producer_run_attempt)
-    retained = any(value is not None for value in producer)
-    if retained and (not isinstance(producer_source, str)
-            or not re.fullmatch('[0-9a-f]{40}', producer_source)
-            or any(type(value) is not int or value < 1 for value in producer[1:])):
-        raise ValueError('Setup Catalog requires the complete exact original producer identity')
-    def metadata(name, limit):
-        if name not in archive.namelist() or archive.getinfo(name).file_size > limit:
-            raise ValueError('Setup Catalog metadata is missing or too large: ' + name)
-        return json.loads(archive.read(name))
-
-    proof = receipt['catalog_opencode']
-    context = metadata('app-chain-context.json', 8 << 20)
-    signer = windows_signing_owner()
-    owner = signer.bundle_owner()
-    distribution = owner.read_chain_context(metadata(signer.APP_DISTRIBUTION_CHAIN, 1 << 20), Path('.'))
-    physical = owner.read_chain_context(receipt['chain_context'], Path('.'))
-    if owner.burn_chain(distribution) != physical or distribution['version'] != version[1:]:
-        raise ValueError('Setup Catalog roster differs from its exact physical chain')
-    expected_chain = [(role, Path(member['file']).name, member['sha256'], member['bytes'])
-                      for role, _, member, _ in owner.chain_packages(physical)]
-    rows = receipt['chain']
-    if rows[0].get('id') == 'BeginCoreUpgrade':
-        upgrade = rows[0]
-        signature = upgrade.get('signature', {})
-        if (upgrade.get('name') not in ('openabstractions.exe', 'upgrade.exe')
-                or upgrade.get('role') != 'upgrade-supervisor'
-                or not isinstance(signature, dict)
-                or any(signature.get(key) != upgrade.get(key) for key in ('name', 'sha256', 'bytes'))):
-            raise ValueError('Setup Catalog has an unexpected upgrade supervisor')
-        windows_signature_proof({'schema': 1, 'result': 'pass', 'policy_sha256': receipt['policy_sha256'],
-                                 'files': [signature]})
-        rows = rows[1:]
-    if [(row.get('id'), row.get('name'), row.get('sha256'), row.get('bytes')) for row in rows] != expected_chain:
-        raise ValueError('Setup Catalog receipt differs from its physical chain')
-    if (not isinstance(run, dict) or not re.fullmatch('[0-9a-f]{40}', str(run.get('head_sha')))
-            or any(type(run.get(key)) is not int or run[key] < 1 for key in ('id', 'run_attempt'))):
-        raise ValueError('Setup Catalog source or run differs from the promoted candidate')
-    # API artifact admission outside this reader authenticates the new assembly.
-    # check_bundle emits the admitted original producer in its Catalog proof;
-    # both that proof and the immutable context must retain the same identity.
-    identity = (dict(source=producer_source, run_id=producer_run_id, run_attempt=producer_run_attempt)
-                if retained else dict(source=run['head_sha'], run_id=run['id'], run_attempt=proof.get('run_attempt')))
-    if (any(type(proof.get(key)) is not int or proof[key] < 1 for key in ('run_id', 'run_attempt'))
-            or (not retained and proof['run_attempt'] > run['run_attempt'])
-            or any(proof.get(key) != value for key, value in identity.items())):
-        raise ValueError('Setup Catalog proof source or run differs from its selected producer')
-    if (context.get('version') != version[1:]
-            or any(type(context.get(key)) is not int for key in ('run_id', 'run_attempt'))
-            or any(context.get(key) != value for key, value in identity.items())):
-        raise ValueError('Setup Catalog source or run differs from the original producer')
-    apps = [app for app in distribution['apps'] if app['id'] == owner.CATALOG_ONLY_APP]
-    if len(apps) != 1:
-        raise ValueError('Setup Catalog requires one exact application package')
-    app = apps[0]
-    signer.producer_hosts(dict(distribution, apps=apps), {'opencode': context['expected_producers']['opencode']},
-                          **identity)
-    name = 'opencode-' + version[1:] + '.msi'
-    package = proof['package']
-    preflight = app['host']['preflight']
-    if (package.get('name') != name or Path(app['file']).name != name or package.get('version') != version[1:]
-            or package.get('upgrade_code') != '{8E0B8005-0E00-5720-9556-E5B984F15A96}'
-            or not re.fullmatch(r'\{[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}\}', str(package.get('product_code')))):
-        raise ValueError('Setup Catalog MSI identity differs')
-    for observed, expected in ((proof['signature'], app), (package, app), (proof['preflight'], preflight)):
-        if (observed.get('name') != Path(expected['file']).name
-                or any(observed.get(key) != expected[key] for key in ('sha256', 'bytes'))):
-            raise ValueError('Setup Catalog signed file differs from the admitted pin')
-    windows_signature_proof({'schema': 1, 'result': 'pass', 'policy_sha256': receipt['policy_sha256'],
-                             'files': [proof['signature'], proof['preflight']]})
-    pin = lambda row: (row['sha256'], row['bytes'])
-    files = {Path(member['file']).name: pin(member)
-             for _, _, member, app in owner.chain_packages(distribution) if app is not None}
-    for binding in context['expected_producers'].values():
-        if 'delivery' in binding:
-            delivery = binding['delivery']
-            for member in (delivery['binary'], *delivery['source']['parts']):
-                member_name = delivery['directory'] + '/' + member['name']
-                if member_name in files:
-                    raise ValueError('duplicate Setup Catalog distribution member')
-                files[member_name] = pin(member)
-    files.update({signer.APP_DISTRIBUTION_CHAIN: None, 'app-chain-context.json': None})
-    external_msis = setup_public_msis(owner, distribution, physical, version) - {name}  # name is published as the Catalog MSI
-    return name, files, external_msis
-
-
-def unpack_setup(blob, digest, destination, version, packages, *, receipt_sink=None, run=None,
-                 producer_source=None, producer_run_id=None, producer_run_attempt=None):
+def unpack_setup(blob, digest, destination, version, packages, *, receipt_sink=None):
     """Check the Setup artifact and write the files it publishes.
 
     packages maps each verified-release package to its SHA-256; the bundle's
@@ -921,21 +684,21 @@ def unpack_setup(blob, digest, destination, version, packages, *, receipt_sink=N
         chain = receipt.get('chain')
         if not isinstance(chain, list) or not chain or not all(isinstance(entry, dict) for entry in chain):
             raise ValueError('Setup receipt has no package chain')
-        split = 'catalog_opencode' in receipt
-        retained = any(value is not None for value in (producer_source, producer_run_id, producer_run_attempt))
-        if retained and not split:
-            raise ValueError('original producer identity requires the Setup Catalog context')
-        if split:
-            catalog, internal, external_msis = setup_catalog_files(archive, receipt, version, run,
-                producer_source=producer_source, producer_run_id=producer_run_id,
-                producer_run_attempt=producer_run_attempt)
-            cores = [row for row in chain if (row.get('id'), row.get('name')) == SETUP_CORE]
-            if len(cores) != 1:
-                raise ValueError('the Setup receipt lacks exactly one core MSI')
-            core = cores[0]
-        else:
-            internal = {}
-            core = chain[0]
+        if chain[0].get('id') == 'BeginCoreUpgrade':
+            # The early upgrade supervisor build_bundle.py adds before the core MSI; it is not published.
+            upgrade, chain = chain[0], chain[1:]
+            signature = upgrade.get('signature', {})
+            if (upgrade.get('name') not in ('openabstractions.exe', 'upgrade.exe')
+                    or upgrade.get('role') != 'upgrade-supervisor'
+                    or not isinstance(signature, dict)
+                    or any(signature.get(key) != upgrade.get(key) for key in ('name', 'sha256', 'bytes'))):
+                raise ValueError('Setup has an unexpected upgrade supervisor')
+            windows_signature_proof({'schema': 1, 'result': 'pass', 'policy_sha256': receipt.get('policy_sha256'),
+                                     'files': [signature]})
+        if len(chain) != 1:
+            raise ValueError('the core Setup chain carries only the core MSI')
+        internal = {}
+        core = chain[0]
         windows_signature_proof({'schema': 1, 'result': 'pass', 'policy_sha256': receipt.get('policy_sha256'),
                                  'files': [entry.get('signature', {}) for entry in chain]})
         if any(entry['signature'].get('sha256') != entry.get('sha256')
@@ -944,23 +707,6 @@ def unpack_setup(blob, digest, destination, version, packages, *, receipt_sink=N
         if (core.get('id'), core.get('name')) != SETUP_CORE or core.get('sha256') != packages.get(SETUP_CORE[1]):
             raise ValueError('the Setup bundle does not carry this release\'s abstraction-x64.msi')
         published = {exe: (bundle.get('sha256'), bundle.get('bytes'))}
-        if split:
-            if catalog in packages:
-                raise ValueError('Setup Catalog MSI collides with a verified release package')
-            published[catalog] = internal.pop(catalog)
-        if split:
-            for name in sorted(external_msis):
-                if name in published or name in packages or name not in internal:
-                    raise ValueError('Setup receipt names an unexpected application package')
-                published[name] = internal.pop(name)
-        else:
-            for entry in chain[1:]:
-                name = entry.get('name')
-                if (not isinstance(name, str)
-                        or not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}-' + re.escape(version[1:]) + r'\.msi', name)
-                        or name in published or name in packages):
-                    raise ValueError('Setup receipt names an unexpected application package')
-                published[name] = (entry.get('sha256'), entry.get('bytes'))
         if set(names) != set(published) | set(internal) | {SETUP_RECEIPT, SETUP_SUMS}:
             raise ValueError('Setup artifact file set differs from its receipt')
         if directories - {parent.as_posix() for name in internal for parent in PurePosixPath(name).parents
@@ -1030,29 +776,15 @@ def unpack_verified(blob, digest, destination, run, version, *, producer_attempt
         if not isinstance(metadata.get('preview'), bool) or metadata.get('macos') not in ('signed', 'unsigned', 'partial'):
             raise ValueError('candidate is missing explicit preview/signing state')
         number = version[1:]
-        packages = {'abstraction-x64.msi', 'abstraction-arm64.msi',
-                    f'abstraction-{number}-linux-amd64.tar.gz', f'abstraction-{number}-linux-arm64.tar.gz'}
+        facts = release_facts_owner()
+        packages = {'abstraction-x64.msi', 'abstraction-arm64.msi'}
+        if not facts.linux_deferred(version):
+            packages.update(facts.linux_packages(version).values())
         if metadata['macos'] == 'signed':
             packages.add(f'abstraction-{number}-macos-universal.pkg')
-        app_pins = Path(__file__).resolve().parent.parent / 'apps.json'
-        if not app_pins.exists():  # private monorepo tests use the authored file before splitting
-            app_pins = Path(__file__).resolve().parents[3] / 'monitor/internal/setup/adopter_assets.json'
-        app_rows = roster(app_pins, admission=metadata.get('release_admission'))
         if tuple(map(int, number.split('-')[0].split('.'))) >= (0, 8, 0):
-            from release_facts import validate_public_admission
-            if metadata.get('release_admission') != app_rows.admission:
-                raise ValueError('candidate declaration differs from the exact source producer capsule')
-            if metadata.get('app_roster_sha256') != hashlib.sha256(app_pins.read_bytes()).hexdigest():
-                raise ValueError('candidate source roster bytes differ from prepared producer source')
-            # Candidate unpack is also used before installed rehearsal. This
-            # validates the declaration; completed delivery remains external.
-            validate_public_admission(app_rows.admission, number, app_rows, run['head_sha'])
             packages.add(runtime_release_asset(archive, version))
             packages.update(pytorch_release_assets(archive, version))
-        if any(row['release_tag'] != version for row in app_rows):
-            raise ValueError('optional app pin release tag differs from candidate')
-        app_packages = validate_release(app_rows, metadata.get('apps', []), archive.open)
-        packages.update(app_packages)
         if set(names) != packages | {'candidate.json', 'NOTES.md', 'SHA256SUMS'}:
             raise ValueError('artifact file set differs from declared packages')
         for name in packages | {'SHA256SUMS'}:
@@ -1075,7 +807,7 @@ def unpack_verified(blob, digest, destination, run, version, *, producer_attempt
         if required_facts and 'release_facts' not in metadata:
             raise ValueError('candidate release facts differ from measured producer inputs')
         if 'release_facts' in metadata:
-            expected_facts = release_facts_owner().producer_record(metadata, fact_assets, unsigned_platforms=['linux'])
+            expected_facts = facts.producer_record(metadata, fact_assets, unsigned_platforms=['linux'])
             if metadata['release_facts'] != expected_facts:
                 raise ValueError('candidate release facts differ from measured producer inputs')
         if not archive.read('NOTES.md').strip():
@@ -1561,7 +1293,7 @@ def main(argv=None):
         retained_setup = directory / 'setup-artifact.zip'
         download(['api', f'repos/{args.repo}/actions/artifacts/{setup["id"]}/zip'], retained_setup)
         setup_receipt = {}
-        setup_assets, setup_sums = unpack_setup(retained_setup, setup['digest'], directory, args.version, packages, receipt_sink=setup_receipt, run=run)
+        setup_assets, setup_sums = unpack_setup(retained_setup, setup['digest'], directory, args.version, packages, receipt_sink=setup_receipt)
         notes = directory / 'NOTES.md'
         if 'release_facts' not in metadata and '`' + setup_name(args.version) + '`' not in notes.read_text(encoding='utf-8'):
             raise ValueError('release notes do not name the signed ' + setup_name(args.version))
@@ -1571,6 +1303,7 @@ def main(argv=None):
         sums.write_bytes(''.join(line + '\n' for line in lines).encode('utf-8'))
         assets = sorted(set(assets) | set(setup_assets))
         assets = public_asset_names(directory, assets, args.version)
+        require_public_linux_signature(args.version, assets)
         if 'release_facts' in metadata:
             record = final_release_facts(metadata, directory, assets, setup_receipt)
             notes.write_text(release_facts_owner().render_notes(notes.read_text(encoding='utf-8'), record), encoding='utf-8')

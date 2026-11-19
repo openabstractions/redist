@@ -1,8 +1,9 @@
-"""Offline checks for the packaged macOS program signing boundary."""
+"""Offline checks for POSIX package assembly and macOS signing."""
 from pathlib import Path
 import plistlib
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,9 +12,53 @@ import build
 
 
 DETAILS = ("Identifier=org.openabstractions.panel\n"
-           "CodeDirectory v=20500 flags=0x10000(runtime)\n"
+           "CodeDirectory v=20500 flags=0x12000(library-validation,runtime)\n"
            "Authority=Developer ID Application: Fixture (TEAM)\n"
            "Timestamp=26 Sep 2026 at 12:00:00\n")
+
+
+class LinuxArchiveLayoutTests(unittest.TestCase):
+    def test_current_tarball_carries_the_panel_and_package_share(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prebuilt = root / "programs"
+            prebuilt.mkdir()
+            for name in ("openabstractions", "modelpack", "Abstraction Panel"):
+                (prebuilt / name).write_bytes(b"fixture program\n")
+            for size in (48, 128, 256, 512):
+                (prebuilt / f"mark-{size}.png").write_bytes(b"icon %d" % size)
+            license_file = root / "LICENSE"
+            license_file.write_text("fixture licence\n", encoding="utf-8")
+            historical = "0.8.1"  # published version predecessor
+            cases = [(historical, f"abstraction-{historical}-linux-amd64", "abstraction", False),
+                     ("0.9.0", "openabstractions-0.9.0-linux-x64", "openabstractions", True)]
+            for version, top, share, current in cases:
+                with self.subTest(version=version):
+                    out = root / version
+                    args = ["build.py", "--platform", "linux", "--arch", "amd64", "--version", version,
+                            "--out", str(out), "--bin", str(prebuilt), "--license", str(license_file)]
+                    with patch.object(sys, "argv", args):
+                        build.main()
+                    with tarfile.open(out / (top + ".tar.gz"), "r:gz") as package:
+                        prefix = top + "/payload/"
+                        files = {file.name.removeprefix(prefix): file for file in package.getmembers()
+                                 if file.isfile() and file.name.startswith(prefix)}
+                        features_path = f".local/share/{share}/FEATURES"
+                        desktop = ".local/share/applications/com.openabstractions.Panel.desktop"
+                        self.assertIn(features_path, files)
+                        self.assertIn(f".local/share/{share}/uninstall.sh", files)
+                        self.assertIn(".config/systemd/user/abstraction-runtime.service", files)
+                        self.assertEqual(desktop in files, current)
+                        self.assertEqual(".local/bin/Abstraction Panel" in files, current)
+                        if current:
+                            self.assertFalse(any(name.startswith(".local/share/abstraction/") for name in files))
+                            with package.extractfile(files[features_path]) as features:
+                                self.assertIn("file service .local/bin/Abstraction Panel", features.read().decode().splitlines())
+                            self.assertEqual(files[".local/bin/Abstraction Panel"].mode, 0o755)
+                            for size in (48, 128, 256, 512):
+                                icon = f".local/share/icons/hicolor/{size}x{size}/apps/com.openabstractions.Panel.png"
+                                with package.extractfile(files[icon]) as data:
+                                    self.assertEqual(data.read(), b"icon %d" % size)
 
 
 class PanelSigningTests(unittest.TestCase):
@@ -162,7 +207,7 @@ class PanelSigningTests(unittest.TestCase):
         self.assertEqual(signed, ["panel", "Abstraction Panel", "Abstraction Panel.app"])
         self.assertEqual(list(identifiers.values()), [build.PANEL_BACKEND_IDENTIFIER,
                          build.PANEL_IDENTIFIER, build.PANEL_IDENTIFIER])
-        self.assertTrue(all("--timestamp" in call and "runtime" in call for call in calls if call[1] == "--force"))
+        self.assertTrue(all("--timestamp" in call and "runtime,library" in call for call in calls if call[1] == "--force"))
         self.assertEqual(calls[-1][1:5], ["--verify", "--deep", "--strict", "--verbose=2"])
         self.assertEqual(Path(calls[-1][-1]), self.app)
 
@@ -243,6 +288,8 @@ class PanelSigningTests(unittest.TestCase):
         prebuilt, argv = self.prebuilt_package_inputs()
         (prebuilt / "AppIcon.icns").write_bytes(b"inert icon")
         (prebuilt / "openabstractions-mcp").write_bytes(b"inert optional MCP")
+        for provider in ("inventoryd", "modelhostd"):
+            (prebuilt / provider).write_bytes(b"inert optional provider")
         signed = {}
         events = []
 
@@ -264,7 +311,8 @@ class PanelSigningTests(unittest.TestCase):
                 self.assertIn(str(target), signed)
             identifier = signed[str(target)]
             return subprocess.CompletedProcess(args, 0, stdout='# designated => identifier "' + identifier + '"\n',
-                                               stderr='Identifier=' + identifier + '\nSignature=adhoc\nTeamIdentifier=not set\n')
+                                               stderr='Identifier=' + identifier + '\nCodeDirectory v=20500 flags=0x12002(adhoc,library-validation,runtime)\n'
+                                                      'Signature=adhoc\nTeamIdentifier=not set\n')
 
         def package(root, files, out, version, work, owner):
             expected = [root / path for path, kind, *_ in build.payload("macos")
@@ -282,7 +330,8 @@ class PanelSigningTests(unittest.TestCase):
         with patch.object(build, "needs"), patch.object(build.subprocess, "run", side_effect=run), \
              patch.object(build, "pkg", side_effect=package), patch.object(sys, "argv", argv):
             self.assertEqual(build.main(), 0)
-        self.assertEqual(set(events), {"openabstractions", "modelpack", "panel", "Abstraction Panel", "openabstractions-mcp", "Abstraction Panel.app"})
+        self.assertEqual(set(events), {"openabstractions", "modelpack", "panel", "Abstraction Panel", "openabstractions-mcp",
+                                      "inventoryd", "modelhostd", "Abstraction Panel.app"})
 
     def test_development_native_failure_and_missing_requirement_refuse(self):
         items = [(str(build.PANEL_APP / "Contents/MacOS/panel"), "gobuild", "charter", "monitor", 0o755)]

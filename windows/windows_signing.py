@@ -7,6 +7,7 @@ import argparse
 import _imp
 import base64
 import hashlib
+import io
 import json
 import importlib.util
 import os
@@ -20,6 +21,7 @@ import tempfile
 from time import sleep as wait_for_artifact_storage
 import zipfile
 import urllib.request
+import uuid
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -36,6 +38,7 @@ SDK_URL = 'https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.buildtoo
 SDK_BYTES = 22566469
 SDK_SHA256 = '1628c77d21ed187c4db998b37b18e267a7f092ae755589e21110c14260b14960'
 SIGNTOOL_SHA256 = 'e7b517a6a2828af2d1fba3da60ae1e322a95141bfae192622725329630caa2b3'
+SDK_SIGNING_PATH = 'bin/10.0.26100.0/x64/'
 
 # One reviewed diagnostic input, never a caller-selected signing target.
 DIAGNOSTIC_HOST = dict(name='launch-helper.exe', bytes=31267328,
@@ -881,9 +884,16 @@ def installer_prior_descriptor(value, *, authority=None):
     if authority is None:
         authority = json.loads(Path(__file__).with_name('installer-prior-authorities.json').read_bytes())
     if (not isinstance(value, dict) or set(value) != {'schema', 'source', 'version', 'priors'}
-            or type(value['schema']) is not int or value['schema'] != 1
+            or type(value['schema']) is not int or value['schema'] not in (1, 2)
             or not re.fullmatch('[0-9a-f]{40}', str(value['source']))
-            or value['version'] != authority['version'] or not isinstance(value['priors'], list)
+            or not isinstance(value['version'], str) or not isinstance(value['priors'], list)):
+        raise ValueError('installer predecessor descriptor differs from selected source authority')
+    if value['schema'] == 2:
+        selected = authority.get('stable_versions', {}).get(value['version'])
+        if not selected or value['priors'] != selected:
+            raise ValueError('stable installer predecessor descriptor differs from selected source authority')
+        return value
+    if (value['version'] != authority['version']
             or len(value['priors']) != len(authority['priors'])):
         raise ValueError('installer predecessor descriptor differs from selected source authority')
     ids = set()
@@ -904,14 +914,55 @@ def installer_prior_descriptor(value, *, authority=None):
     return value
 
 
+def installer_prior_archive_pin(selected):
+    """A stable release uses a derived archive; a legacy draft owns its archive asset."""
+    return selected['archive'] if 'stable' in selected else selected['asset']
+
+
+def installer_prior_file(path, pin):
+    path = Path(path)
+    if (path.is_symlink() or path.is_junction() or not path.is_file()
+            or path.stat().st_nlink != 1 or path.stat().st_size != pin['bytes']):
+        raise ValueError('installer predecessor file differs from frozen input')
+    with path.open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != pin['sha256']:
+            raise ValueError('installer predecessor file differs from frozen input')
+    return path
+
+
+def derive_stable_installer_prior(selected, hosted_archive, setup, core, archive):
+    """Build the source-pinned three-member archive from original published bytes."""
+    stable = selected['stable']
+    setup = installer_prior_file(setup, stable['setup'])
+    core = installer_prior_file(core, stable['core'])
+    hosted_archive = installer_prior_file(hosted_archive, stable['receipt_artifact'])
+    receipt_name = 'bundle-receipt.json'
+    with zipfile.ZipFile(hosted_archive) as hosted:
+        entries = [entry for entry in hosted.infolist() if entry.filename == receipt_name]
+        if len(entries) != 1 or not 0 < entries[0].file_size <= 1 << 20:
+            raise ValueError('stable predecessor needs its original bounded Setup receipt')
+        raw = hosted.read(entries[0])
+    if hashlib.sha256(raw).hexdigest() != selected['receipt_sha256']:
+        raise ValueError('stable predecessor original receipt differs from selected authority')
+    # Define archive bytes independently of download mtimes, compression tools and OS.
+    with zipfile.ZipFile(archive, 'x') as output:
+        for name, path in ((stable['setup']['name'], setup), (stable['core_receipt_name'], core),
+                           (receipt_name, None)):
+            entry = zipfile.ZipInfo(name)
+            entry.create_system = 0
+            entry.external_attr = 0o600 << 16
+            with output.open(entry, 'w') as member:
+                if path is None:
+                    member.write(raw)
+                else:
+                    with path.open('rb') as stream:
+                        shutil.copyfileobj(stream, member)
+    installer_prior_members(archive, selected)
+
+
 def installer_prior_members(archive, selected):
     """Read the original receipt and its exact sibling core/Setup bytes, without effects."""
-    path = Path(archive)
-    if path.is_symlink() or path.is_junction() or not path.is_file() or path.stat().st_nlink != 1:
-        raise ValueError('installer predecessor archive is missing or linked')
-    pin = selected['asset']
-    if path.stat().st_size != pin['bytes'] or hashlib.sha256(path.read_bytes()).hexdigest() != pin['sha256']:
-        raise ValueError('installer predecessor archive differs from frozen input')
+    path = installer_prior_file(archive, installer_prior_archive_pin(selected))
     try:
         content = zipfile.ZipFile(path)
     except zipfile.BadZipFile as error:
@@ -935,6 +986,14 @@ def installer_prior_members(archive, selected):
     core = [p for p in receipt['chain'] if p['id'] == 'OpenAbstractions']
     if len(core) != 1:
         raise ValueError('installer predecessor needs one core MSI')
+    if 'stable' in selected:
+        stable = selected['stable']
+        if (receipt['bundle']['name'] != stable['setup']['name']
+                or core[0]['name'] != stable['core_receipt_name']
+                or any(member[key] != stable[kind][key]
+                       for kind, member in (('setup', receipt['bundle']), ('core', core[0]))
+                       for key in ('sha256', 'bytes'))):
+            raise ValueError('stable predecessor receipt differs from published Setup or MSI authority')
     expected = {'bundle-receipt.json'}
     for member in (receipt['bundle'], core[0]):
         name = member['name']; expected.add(name)
@@ -947,8 +1006,11 @@ def installer_prior_members(archive, selected):
     return members
 
 
-def installer_prior_history(descriptor, archives, destination, *, wix='wix', authority=None, environment=None):
-    """Use the existing verified MSI extraction owner to derive the B3 history."""
+def extract_installer_priors(descriptor, archives, destination, *, authority=None):
+    """Write each prior's original receipt beside its Setup and core MSI.
+
+    Returns the ordered (receipt, receipt SHA-256, ProductCode) triples that
+    build.py takes as --installer-prior."""
     installer_prior_descriptor(descriptor, authority=authority)
     if len(archives) != len(descriptor['priors']):
         raise ValueError('installer predecessor archive roster differs')
@@ -961,6 +1023,12 @@ def installer_prior_history(descriptor, archives, destination, *, wix='wix', aut
         for name, raw in members.items():
             (root / name).write_bytes(raw)
         triples.append((str(root / 'bundle-receipt.json'), selected['receipt_sha256'], selected['product_code']))
+    return triples
+
+
+def installer_prior_history(descriptor, archives, destination, *, wix='wix', authority=None, environment=None):
+    """Use the existing verified MSI extraction owner to derive the B3 history."""
+    triples = extract_installer_priors(descriptor, archives, destination, authority=authority)
     directory = Path(__file__).parent
     _imp.acquire_lock()
     saved_path = list(sys.path)
@@ -980,6 +1048,50 @@ def installer_prior_history(descriptor, archives, destination, *, wix='wix', aut
             if value is None:sys.modules.pop(name,None)
             else:sys.modules[name]=value
         _imp.release_lock()
+
+
+def receive_stable_installer_prior(selected, folder, *, fetch, download, receiver):
+    stable = selected['stable']
+    repo = stable['repository']
+    api = f'repos/{repo}/'
+    release = fetch(api + 'releases/' + str(stable['release_id']))
+    if (release.get('id') != stable['release_id'] or release.get('tag_name') != stable['tag']
+            or release.get('draft') is not False or release.get('prerelease') is not False
+            or not release.get('published_at')):
+        raise ValueError('stable installer predecessor requires the pinned published release')
+    pins = (stable['setup'], stable['core'])
+    for asset in pins:
+        matches = [row for row in release.get('assets', []) if row.get('id') == asset['id']]
+        if (len(matches) != 1 or matches[0].get('name') != asset['name']
+                or matches[0].get('size') != asset['bytes']
+                or matches[0].get('digest') != 'sha256:' + asset['sha256']):
+            raise ValueError('stable installer predecessor asset differs from published release')
+    pin = stable['receipt_artifact']
+    run_id, attempt = pin['run_id'], pin['run_attempt']
+    run = fetch(f'{api}actions/runs/{run_id}/attempts/{attempt}')
+    if (run.get('id') != run_id or run.get('head_sha') != pin['source']
+            or run.get('run_attempt') != attempt or run.get('path') != '.github/workflows/candidate.yml'
+            or run.get('event') != 'workflow_dispatch' or run.get('conclusion') != 'success'
+            or run.get('repository', {}).get('full_name') != repo
+            or run.get('head_repository', {}).get('full_name') != repo):
+        raise ValueError('stable installer predecessor receipt differs from signed Setup producer')
+    artifact_route = api + 'actions/artifacts/' + str(pin['id'])
+    artifact = fetch(artifact_route)
+    workflow = artifact.get('workflow_run', {})
+    if (artifact.get('id') != pin['id'] or artifact.get('name') != pin['name']
+            or artifact.get('expired') is not False or artifact.get('size_in_bytes') != pin['bytes']
+            or artifact.get('digest') != 'sha256:' + pin['sha256']
+            or workflow.get('id') != run_id or workflow.get('head_sha') != pin['source']):
+        raise ValueError('stable installer predecessor receipt artifact differs from exact hosted identity')
+    with tempfile.TemporaryDirectory() as temporary:
+        inputs = Path(temporary)
+        receiver.receive_assets(inputs, repo, {asset['name']: dict(id=asset['id'], name=asset['name'],
+            sha256=asset['sha256'], size_bytes=asset['bytes']) for asset in pins},
+            fetch=fetch, download=download, created=[])
+        hosted = inputs / 'hosted-receipt.zip'
+        download(['api', artifact_route + '/zip'], hosted)
+        derive_stable_installer_prior(selected, hosted, inputs / stable['setup']['name'],
+                                      inputs / stable['core']['name'], folder / selected['archive']['name'])
 
 
 def receive_installer_priors(descriptor, destination, *, fetch, download, environment):
@@ -1006,6 +1118,11 @@ def receive_installer_priors(descriptor, destination, *, fetch, download, enviro
     destination = Path(destination)
     destination.mkdir()
     for index, selected in enumerate(descriptor['priors']):
+        folder = destination / str(index)
+        if 'stable' in selected:
+            folder.mkdir()
+            receive_stable_installer_prior(selected, folder, fetch=fetch, download=download, receiver=receiver)
+            continue
         asset = selected['asset']
         release = fetch(api + 'releases/' + str(asset['release_id']))
         if (release.get('id') != asset['release_id'] or release.get('draft') is not True
@@ -1015,7 +1132,7 @@ def receive_installer_priors(descriptor, destination, *, fetch, download, enviro
         if (len(matches) != 1 or matches[0].get('name') != asset['name']
                 or matches[0].get('size') != asset['bytes'] or matches[0].get('digest') != 'sha256:' + asset['sha256']):
             raise ValueError('installer predecessor asset differs from its frozen source descriptor')
-        folder = destination / str(index); folder.mkdir()
+        folder.mkdir()
         receiver.receive_assets(folder, asset['repository'], {asset['name']:dict(id=asset['id'], name=asset['name'],
             sha256=asset['sha256'], size_bytes=asset['bytes'])}, fetch=fetch, download=download, created=[])
         installer_prior_members(folder / asset['name'], selected)
@@ -1041,7 +1158,7 @@ def check_installer_prior_intake(descriptor, destination, *, artifact_attempt, e
     if receipt != dict(schema=1, descriptor=descriptor, producer=expected):
         raise ValueError('installer predecessor intake differs from selected descriptor or same-run producer')
     for index, selected in enumerate(descriptor['priors']):
-        installer_prior_members(destination / str(index) / selected['asset']['name'], selected)
+        installer_prior_members(destination / str(index) / installer_prior_archive_pin(selected)['name'], selected)
     return receipt
 
 
@@ -1267,7 +1384,7 @@ def consume_artifact(artifact_id, digest, name, source, run_id, attempt, destina
                 break
             wait_for_artifact_storage(15 * (attempt_index + 1))
         if result.returncode:
-            raise ValueError('Windows producer artifact download digest differs')
+            raise ValueError(f'gh api artifacts/{artifact_id}/zip failed with exit {result.returncode}: {error.strip()}')
         return extract_retained_artifact(archive_path, artifact_id, digest, name, source,
                                          run_id, attempt, destination, receipt=receipt)
 
@@ -1293,6 +1410,45 @@ def payload_rows(path):
     return owner.rows(Path(path).resolve())
 
 
+def prepared_signing_tool(tool):
+    """Re-admit the existing dedicated SDK directory without provisioning it."""
+    tool = Path(tool)
+    if not tool.is_absolute() or tool.name != 'signtool.exe':
+        raise ValueError('standalone predecessor requires the prepared Microsoft SDK SignTool')
+    file_boundary.ordinary_path(tool, kind='file')
+    if tool.resolve(strict=True) != tool:
+        raise ValueError('prepared Windows SDK SignTool needs its physical path')
+    root = tool.parent
+    package = root / ('Microsoft.Windows.SDK.BuildTools.' + SDK_VERSION + '.nupkg')
+    file_boundary.ordinary_path(package, kind='file')
+    with package.open('rb') as stream:
+        if os.fstat(stream.fileno()).st_nlink != 1:
+            raise ValueError('prepared Windows SDK signing package is linked')
+        raw = stream.read(SDK_BYTES + 1)
+    if len(raw) != SDK_BYTES or hashlib.sha256(raw).hexdigest() != SDK_SHA256:
+        raise ValueError('prepared Windows SDK signing package differs from the exact Microsoft pin')
+
+    roster = {root: {package.name}}
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        for entry in archive.infolist():
+            if entry.is_dir() or not entry.filename.startswith(SDK_SIGNING_PATH):
+                continue
+            relative = PurePosixPath(entry.filename.removeprefix(SDK_SIGNING_PATH))
+            if relative.is_absolute() or not relative.parts or '..' in relative.parts or '\\' in str(relative) or ':' in str(relative):
+                raise ValueError('unexpected pinned Windows SDK signing member')
+            member = root.joinpath(*relative.parts)
+            for descendant in (member, *member.parents[:len(relative.parts) - 1]):
+                roster.setdefault(descendant.parent, set()).add(descendant.name)
+            file_boundary.ordinary_path(member, kind='file')
+            expected = hashlib.sha256(archive.read(entry)).hexdigest()
+            if member == tool and expected != SIGNTOOL_SHA256:
+                raise ValueError('prepared SignTool differs from the exact reviewed Microsoft SDK binary')
+            installer_prior_file(member, {'bytes': entry.file_size, 'sha256': expected})
+    if tool.name not in roster[root] or any({item.name for item in folder.iterdir()} != names for folder, names in roster.items()):
+        raise ValueError('prepared Windows SDK signing folder differs from its owned member roster')
+    return tool
+
+
 def prepare_tools(root, github_env=None):
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -1304,11 +1460,10 @@ def prepare_tools(root, github_env=None):
         digest = hashlib.file_digest(source, 'sha256').hexdigest()
     if package.stat().st_size != SDK_BYTES or digest != SDK_SHA256:
         raise ValueError('Windows SDK signing tools package differs from its exact Microsoft pin')
-    prefix = 'bin/10.0.26100.0/x64/'
     with zipfile.ZipFile(package) as archive:
         for entry in archive.infolist():
-            if entry.filename.startswith(prefix) and not entry.is_dir():
-                name = entry.filename[len(prefix):]
+            if entry.filename.startswith(SDK_SIGNING_PATH) and not entry.is_dir():
+                name = entry.filename[len(SDK_SIGNING_PATH):]
                 relative = PurePosixPath(name)
                 if relative.is_absolute() or '..' in relative.parts or '\\' in name or ':' in name or name in ('', '.', '..'):
                     raise ValueError('unexpected pinned Windows SDK signing member')
@@ -1470,177 +1625,6 @@ def bundle_owner():
     return module
 
 
-def producer_hosts(chain, expected_producers, *, source, run_id, run_attempt, delivery_root=None,delivery_directories=None):
-    """Join caller-owned reviewed pins to facts from actual artifact intake.
-
-    Retained intake JSON is provenance evidence. The workflow must supply the
-    expected source/run/attempt and source-owned supplier pins independently.
-    """
-    apps = {app['id']: app for app in chain['apps']}
-    catalog_admitted={}
-    if isinstance(expected_producers,dict):
-        catalog=set(expected_producers)-set(apps)
-        if delivery_directories is not None and (not isinstance(delivery_directories,dict) or set(delivery_directories)-catalog):
-            raise ValueError('catalog receiving directories name an unselected application')
-        if catalog:
-            if delivery_root is None:
-                raise ValueError('application omitted from installer chain without actual catalog delivery')
-            pair_path=Path(__file__).resolve().parent.parent/'scripts/app_pair_receipt.py'
-            spec=importlib.util.spec_from_file_location('native_catalog_delivery',pair_path)
-            pair=importlib.util.module_from_spec(spec);spec.loader.exec_module(pair)
-            for app_id in catalog:
-                actual=pair.inspect_native_delivery(delivery_root,expected_producers[app_id],
-                    source=source,run_id=run_id,run_attempt=run_attempt,
-                    archive_directory=(delivery_directories or {}).get(app_id))
-                if actual['app']!=app_id:raise ValueError('catalog application differs from selected delivery')
-                catalog_admitted[app_id]=dict(expected_producers[app_id],delivery=actual)
-            expected_producers={key:value for key,value in expected_producers.items() if key in apps}
-    if not apps:
-        if expected_producers:
-            raise ValueError('producer host expectations name no selected host')
-        return catalog_admitted
-    if (not re.fullmatch('[0-9a-f]{40}', str(source))
-            or any(type(value) is not int or value < 1 for value in (run_id, run_attempt))
-            or not isinstance(expected_producers, dict) or set(expected_producers) != set(apps)):
-        raise ValueError('official hosts require exact admitted producer expectations')
-    admitted = dict(catalog_admitted)
-    for app_id, app in apps.items():
-        expected = expected_producers[app_id]
-        modern = 'embedded_integration' in app
-        fields = {'source', 'run_id', 'run_attempt', 'artifact', 'intake',
-                  'embedded_integration' if modern else 'expected_payload'}
-        if 'host' in app:
-            fields.add('host')
-        if not isinstance(expected, dict) or set(expected) != fields:
-            raise ValueError('invalid expected official-host producer binding')
-        proof, artifact = expected['intake'], expected['artifact']
-        pin = expected.get('host')
-        if (not isinstance(artifact, dict) or set(artifact) != {'id', 'name', 'sha256'}
-                or type(artifact['id']) is not int or artifact['id'] < 1
-                or not isinstance(artifact['name'], str) or not artifact['name'].endswith('-' + str(run_attempt))
-                or not re.fullmatch('[0-9a-f]{64}', str(artifact['sha256']))):
-            raise ValueError('invalid producer artifact')
-        own_host=isinstance(pin,dict) and set(pin)=={'name','sha256','bytes','unsigned','signature'}
-        if 'host' in app and (not isinstance(pin, dict) or set(pin) not in ({'name', 'sha256', 'bytes'}, {'name','sha256','bytes','unsigned','signature'})
-                or not isinstance(pin['name'], str)
-                or type(pin['bytes']) is not int or pin['bytes'] < 1
-                or not re.fullmatch('[0-9a-f]{64}', str(pin['sha256']))):
-            raise ValueError('invalid official-host artifact or supplier pin')
-        if (not isinstance(proof, dict) or set(proof) != {'schema', 'kind', 'source', 'run_id', 'run_attempt', 'artifact', 'files'}
-                or type(proof['schema']) is not int or proof['schema'] != 1 or proof['kind'] != 'windows-artifact-intake'
-                or any(type(value[key]) is not int for value in (expected, proof) for key in ('run_id', 'run_attempt'))
-                or any(expected[key] != value or proof[key] != value
-                       for key, value in (('source', source), ('run_id', run_id), ('run_attempt', run_attempt)))
-                or proof['artifact'] != artifact or not isinstance(proof['files'], list)):
-            raise ValueError('official-host intake differs from expected source/run/attempt/artifact')
-        names = set()
-        for row in proof['files']:
-            if (not isinstance(row, dict) or set(row) != {'name', 'sha256', 'bytes'}
-                    or not isinstance(row['name'], str) or not row['name']
-                    or PurePosixPath(row['name']).is_absolute() or '..' in PurePosixPath(row['name']).parts
-                    or '\\' in row['name'] or ':' in row['name'] or row['name'] in names
-                    or PurePosixPath(row['name']).as_posix() != row['name']
-                    or not re.fullmatch('[0-9a-f]{64}', str(row['sha256']))
-                    or type(row['bytes']) is not int or row['bytes'] < 0):
-                raise ValueError('invalid closed producer extracted inventory')
-            names.add(row['name'])
-        if modern:
-            # The selected-source receiver owns wrapper validation. This join
-            # retains its exact tuple through the API-admitted byte inventory.
-            bundle = bundle_owner()
-            embedded = bundle.embedded_integration(expected['embedded_integration'])
-            if (set(app) != {'id', 'title', 'host', 'embedded_integration'} or app_id != 'comfyui'
-                    or 'preparation' not in app['host'] or 'preflight' in app['host']
-                    or embedded != app['embedded_integration'] or not own_host):
-                raise ValueError('embedded integration differs from the admitted custom Desktop')
-            # Source policy and original integration are joined by the selected
-            # producer against its complete signed Desktop tree. The raw
-            # runtime manifest is also an actual API-admitted transport member.
-            for role in ('backend_manifest',):
-                member = embedded[role]
-                if not any(all(row[key] == member[key] for key in ('bytes', 'sha256'))
-                           and row['name'] == 'provenance/inputs/' + member['name']
-                           for row in proof['files']):
-                    raise ValueError('embedded integration member is absent from producer intake: ' + role)
-        else:
-            payload = validate_expected_payload(expected['expected_payload'])
-            if (payload['msi'] not in proof['files']
-                    or Path(payload['msi']['name']).name != Path(app['file']).name):
-                raise ValueError('app MSI is not the admitted producer input')
-        raw_pin={key:pin[key] for key in ('name','sha256','bytes')} if pin is not None else None
-        if own_host:
-            unsigned=pin['unsigned'];signature=pin['signature']
-            if (not isinstance(unsigned,dict) or set(unsigned)!={'sha256','bytes'} or type(unsigned['bytes']) is not int or unsigned['bytes']<=0
-                    or not re.fullmatch('[0-9a-f]{64}',str(unsigned['sha256'])) or not isinstance(signature,dict)
-                    or signature.get('name')!=Path(pin['name']).name
-                    or any(signature.get(key)!=pin[key] for key in ('sha256','bytes'))):
-                raise ValueError('invalid own-host signing transformation')
-            raw_pin=dict(name=pin['name'],**unsigned)
-        if pin is not None and (raw_pin not in proof['files'] or Path(pin['name']).name != Path(app['host']['file']).name
-                or (pin['sha256'], pin['bytes']) != (app['host']['sha256'], app['host']['bytes'])):
-            raise ValueError('official host is not the reviewed admitted supplier member')
-        if pin is not None:
-            admitted[app_id] = {key: expected[key] for key in ('source', 'run_id', 'run_attempt', 'artifact', 'host')}
-            if modern:
-                admitted[app_id]['embedded_integration'] = embedded
-    return admitted
-
-
-
-def application_context_policy():
-    """Load the existing selected-source owner from this exact candidate."""
-    path = Path(__file__).resolve().parent.parent / 'scripts/train/steps/build_application_msis.py'
-    spec = importlib.util.spec_from_file_location('application_context_policy', path)
-    owner = importlib.util.module_from_spec(spec)
-    exec(compile(path.read_bytes(), str(path), 'exec'), owner.__dict__)
-    return owner
-
-
-def application_policy_helpers():
-    # The private checkout maps these two owners into scripts/ in its redist
-    # projection. Choose the source layout relative to this entry point.
-    root = Path(__file__).resolve().parents[1]
-    if (root / 'scripts/split.manifest').is_file():
-        from release.facts import validate_public_admission
-        helper = importlib.import_module('research.org-edits.redist.app_producer_inputs')
-    else:
-        scripts = root / 'scripts'
-        sys.path.insert(0, str(scripts))
-        from release_facts import validate_public_admission
-        helper = application_context_policy().load_owner(scripts / 'app_producer_inputs.py', 'application_input_owner')
-    return validate_public_admission, helper
-
-
-def application_source_policy(checkout, source, version, *, producer_source=None, policy_revision=None):
-    """Read release policy data from the independently selected local redist commit."""
-    if not re.fullmatch('[0-9a-f]{40}', source or ''):
-        raise ValueError('Catalog policy requires an exact source commit')
-    checkout = file_boundary.ordinary_path(checkout, kind='directory')
-    command = ['git', '--no-replace-objects', '-C', str(checkout)]
-    environment = git_env.source_git_environment()
-    for key in SECRET_ENV:
-        environment.pop(key, None)
-    def read(*args):
-        return subprocess.check_output([*command, *args], env=environment, timeout=30)
-    if read('rev-parse', '--verify', 'HEAD').decode('ascii').strip() != source:
-        raise ValueError('Catalog policy checkout does not match the selected source')
-    revision = policy_revision or source
-    if policy_revision is not None and (
-            not re.fullmatch('[0-9a-f]{40}', policy_revision) or policy_revision != producer_source):
-        raise ValueError('retained policy revision must match the independently selected producer source')
-    owner = application_context_policy()
-    validate, helper = application_policy_helpers()
-    with tempfile.TemporaryDirectory(prefix='oa-catalog-policy-') as temporary:
-        policy_root = Path(temporary)
-        for name in ('apps.json', 'npm.tsv', 'pypi.tsv', 'app-sources.tsv'):
-            if int(read('cat-file', '-s', revision + ':' + name)) > 1 << 20:
-                raise ValueError('Catalog source policy file exceeds its bound')
-            (policy_root / name).write_bytes(read('show', revision + ':' + name))
-        required = owner.installer_scope(version, policy_root=policy_root, validate=validate)
-        _, sources = owner.selected_sources(required, version, producer_source=producer_source or source, policy_root=policy_root, helper=helper, validate=validate)
-    return required, sources
-
-
 def _application_file_state(path, *, read_limit=None):
     """Bounded content measurement for the two app-context transport owners."""
     path = Path(path)
@@ -1673,25 +1657,14 @@ def _application_file_state(path, *, read_limit=None):
 
 
 def retained_application_context(root, context_path, *, source, run_id, artifact_id, artifact_name,
-                                 artifact_digest, artifact_attempt, version, required, sources,
-                                 producer_source=None, producer_run_id=None, producer_run_attempt=None):
-    """Receive prior mandatory signer observations inside exact API-admitted bytes.
+                                 artifact_digest, artifact_attempt, version):
+    """Receive a retained core Setup artifact's chain context inside exact API-admitted bytes.
 
-    The reviewed DAG supplies the enclosing descriptor independently. Source
-    selection is recomputed from this candidate; JSON supplies no authority.
-    Current native/container verification remains mandatory at each consumer.
-    An explicit original source/run/attempt binds retained context independently
-    of the enclosing API artifact; omission preserves the same-source rule.
+    The reviewed DAG supplies the enclosing descriptor independently; JSON
+    supplies no authority. The core chain selects no application, so the
+    context names no source and no producer. Current native/container
+    verification remains mandatory at each consumer.
     """
-    explicit_producer = any(value is not None for value in
-                            (producer_source, producer_run_id, producer_run_attempt))
-    if explicit_producer:
-        if (not isinstance(producer_source,str) or not re.fullmatch('[0-9a-f]{40}',producer_source)
-                or any(type(value) is not int or value < 1 for value in
-                       (producer_run_id,producer_run_attempt))):
-            raise ValueError('original application producer identity requires exact source/run/attempt')
-    else:
-        producer_source,producer_run_id = source,run_id
     root, context_path = Path(root), Path(context_path)
     if root.is_symlink() or root.is_junction() or getattr(root.lstat(), 'st_file_attributes', 0) & 0x400:
         raise ValueError('application context extraction root is linked')
@@ -1699,7 +1672,6 @@ def retained_application_context(root, context_path, *, source, run_id, artifact
     if (not isinstance(source, str) or not re.fullmatch('[0-9a-f]{40}', source)
             or any(type(value) is not int or value < 1 for value in (run_id, artifact_id, artifact_attempt))
             or artifact_name not in ('windows-msi-signed-' + str(artifact_attempt),
-                                     'windows-app-signed-' + str(artifact_attempt),
                                      'setup-bundle-raw-' + str(artifact_attempt),
                                      'setup-bundle-' + str(artifact_attempt))
             or not isinstance(artifact_digest, str) or not re.fullmatch('[0-9a-f]{64}', artifact_digest)):
@@ -1751,137 +1723,36 @@ def retained_application_context(root, context_path, *, source, run_id, artifact
         raise ValueError('consumed application context bytes differ from admitted pin')
     context = json.loads(context_bytes)
     if (not isinstance(context, dict) or set(context) != {'version', 'source', 'run_id', 'run_attempt', 'sources', 'expected_producers'}
-            or context['version'] != version or context['source'] != producer_source or context['run_id'] != producer_run_id
+            or context['version'] != version or context['source'] != source or context['run_id'] != run_id
             or type(context['run_id']) is not int or type(context['run_attempt']) is not int or context['run_attempt'] < 1
-            or (explicit_producer and context['run_attempt'] != producer_run_attempt)
-            or context['sources'] != sources or not isinstance(context['expected_producers'], dict)
-            or set(context['expected_producers']) != set(required)):
-        raise ValueError('retained application context differs from current selected source policy')
-    for binding in context['expected_producers'].values():
-        if (not isinstance(binding, dict) or binding.get('source') != producer_source
-                or type(binding.get('run_id')) is not int or type(binding.get('run_attempt')) is not int
-                or binding.get('run_id') != producer_run_id or binding.get('run_attempt') != context['run_attempt']):
-            raise ValueError('retained application binding differs from original producer identity')
+            or context['sources'] != {} or context['expected_producers'] != {}):
+        raise ValueError('retained chain context differs from the core chain, which selects no application')
     for name, state in observed.items():
         path = msi_extracted_member(root, 'SourceDir\\' + name.replace('/', '\\'))
         if _application_file_state(path) != state:
             raise ValueError('application context member changed during admission')
     if _application_file_state(intake_path, read_limit=8 << 20) != intake_bytes:
         raise ValueError('application context intake changed during admission')
-    return (dict(expected_producers=context['expected_producers'], source=producer_source,
-                 run_id=producer_run_id, run_attempt=context['run_attempt']),
+    return (dict(source=source, run_id=run_id, run_attempt=context['run_attempt']),
             dict(sha256=context_digest, bytes=context_size))
 
 
-APP_DISTRIBUTION_CHAIN = 'app-distribution-chain.json'
-
-
-def copy_chain_distribution(chain_path, out, context_path=None, *, context_pin=None):
-    """Copy every external app role from the existing chain, with sealed pins."""
-    owner = bundle_owner(); chain = owner.read_chain(Path(chain_path)); owner.chain_context(chain)
-    owner.check_pins(chain)
-    out = Path(out).absolute()
-    copies = []
-    names = {path.name.casefold() for path in out.iterdir()} if out.exists() else set()
-    for _, _, package, app in owner.chain_packages(chain):
-        if app is None: continue  # Core is embedded; existing release carries its separate MSI.
-        source = member(Path(package['file']).parent, Path(package['file']).name)
-        name = source.name
-        if name.casefold() in names: raise ValueError('flat Setup distribution has a package name collision')
-        names.add(name.casefold()); copies.append((source, name, package))
-    split = owner.burn_chain(chain) != chain
-    if split:
-        if APP_DISTRIBUTION_CHAIN in names:
-            raise ValueError('flat Setup application distribution context collides')
-        names.add(APP_DISTRIBUTION_CHAIN)
-    if context_path is not None:
-        context_path = Path(context_path)
-        if 'app-chain-context.json' in names: raise ValueError('flat Setup distribution context collides')
-        if (not isinstance(context_pin, dict) or set(context_pin) != {'sha256', 'bytes'}
-                or type(context_pin['bytes']) is not int or not 0 <= context_pin['bytes'] <= 8 << 20
-                or not isinstance(context_pin['sha256'], str) or not re.fullmatch('[0-9a-f]{64}', context_pin['sha256'])):
-            raise ValueError('flat Setup distribution requires its admitted context pin')
-        if _application_file_state(context_path)[1:] != (context_pin['sha256'], context_pin['bytes']):
-            raise ValueError('flat Setup distribution context changed after admission')
-        copies.append((context_path, 'app-chain-context.json', context_pin))
-        context=json.loads(context_path.read_bytes())
-        pair_path=Path(__file__).resolve().parent.parent/'scripts/app_pair_receipt.py'
-        spec=importlib.util.spec_from_file_location('native_catalog_copy',pair_path)
-        pair=importlib.util.module_from_spec(spec);spec.loader.exec_module(pair)
-        for binding in context['expected_producers'].values():
-            if 'delivery' not in binding:continue
-            pair.inspect_native_delivery(context_path.parent,binding,source=context['source'],
-                run_id=context['run_id'],run_attempt=context['run_attempt'])
-            delivery=binding['delivery'];directory=delivery['directory']
-            for selected in (delivery['binary'],*delivery['source']['parts']):
-                name=directory+'/'+selected['name']
-                if name.casefold() in names:raise ValueError('catalog delivery collides with Setup distribution')
-                names.add(name.casefold())
-                copies.append((context_path.parent/name,name,selected))
-    out.mkdir(parents=True, exist_ok=True)
-    for source, name, pin in copies:
-        state = _application_file_state(source)
-        if state[1:] != (pin['sha256'], pin['bytes']):
-            raise ValueError('flat Setup distribution source changed')
-        destination = out / name
-        destination.parent.mkdir(parents=True,exist_ok=True)
-        for parent in (destination.parent,*destination.parent.parents):
-            if parent.is_symlink() or parent.is_junction() or getattr(parent.lstat(),'st_file_attributes',0)&0x400:
-                raise ValueError('Setup distribution destination is redirected')
-            if parent==out.absolute():break
-        with source.open('rb') as stream, destination.open('xb') as target:
-            if (os.fstat(stream.fileno()).st_dev, os.fstat(stream.fileno()).st_ino) != state[0]:
-                raise ValueError('flat Setup distribution source identity changed')
-            shutil.copyfileobj(stream, target, length=1 << 20)
-        if _application_file_state(source) != state or _application_file_state(destination)[1:] != state[1:]:
-            raise ValueError('flat Setup distribution copy changed')
-    if split:
-        with (out / APP_DISTRIBUTION_CHAIN).open('x', encoding='utf-8') as stream:
-            stream.write(json.dumps(owner.chain_context(chain), indent=2) + '\n')
-
-
-def prepare_chain(root, release, out, policy, policy_sha256, *, expected_producers=None,
-                  source=None, run_id=None, run_attempt=None, signtool=None):
+def prepare_chain(root, release, out, policy, policy_sha256):
+    """Pin the signed core MSI into the core Setup chain, which carries no application."""
     root, release, out = Path(root), Path(release), Path(out)
-    signatures = verify_receipt(json.loads((root / 'signatures.json').read_bytes()), policy, root,
-                                policy_sha256=policy_sha256)
+    verify_receipt(json.loads((root / 'signatures.json').read_bytes()), policy, root, policy_sha256=policy_sha256)
     owner = bundle_owner()
     staged_metadata = json.loads((root / 'apps/chain.json').read_bytes())
     if not isinstance(staged_metadata, dict) or set(staged_metadata) != {'version', 'apps'}:
-        raise ValueError('staged app chain requires exactly version and apps')
-    def pin(path):
-        data = path.read_bytes()
-        return {'file': str(path.resolve()), 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
+        raise ValueError('staged chain requires exactly version and apps')
     core = root / 'core/abstraction-x64.msi'
-    if core.read_bytes() != (release / core.name).read_bytes():
+    data = core.read_bytes()
+    if data != (release / core.name).read_bytes():
         raise ValueError('signed core MSI differs from independently verified release')
-    metadata = owner.validate_chain(dict(staged_metadata, core=pin(core)), root / 'apps')
-    producer_hosts(metadata, expected_producers, source=source, run_id=run_id, run_attempt=run_attempt,delivery_root=root)
-    own_names = {row['name'] for row in signatures['files']}
-    own_proofs = {row['name']: row for row in signatures['files']}
-    copies = []
-    for _, _, package, row in owner.chain_packages(metadata):
-        if row is not None:
-            path = member(root, 'apps/apps/' + row['id'] + '/' + Path(package['file']).name)
-            if package is not row.get('host') and Path(os.path.relpath(path, root)).as_posix() not in own_names:
-                raise ValueError('own app MSI, preflight or preparation lacks its OA signature receipt')
-            if package is row.get('host') and (pin(path)['sha256'], pin(path)['bytes']) != (package['sha256'], package['bytes']):
-                raise ValueError('official host changed after admitted producer input')
-            if package is row:
-                if signtool is None:
-                    raise ValueError('app payload readback requires the pinned signing tool')
-                verify_msi_payload(path, policy, signtool,
-                                   expected_payload=expected_producers[row['id']]['expected_payload'],
-                                   container_proof=own_proofs[Path(os.path.relpath(path, root)).as_posix()])
-            package.update(pin(path))
-            copies.append((package, out / 'apps' / row['id'] / path.name))
-    # Validate flat distribution names before writing any chain output.
+    metadata = owner.validate_chain(dict(staged_metadata, core={'file': str(core.resolve()),
+        'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}), root / 'apps')
     owner.chain_context(metadata)
     out.mkdir(parents=True, exist_ok=True)
-    for package, destination in copies:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(package['file'], destination)
-        package['file'] = destination.relative_to(out).as_posix()
     shutil.copyfile(core, out / core.name)
     metadata['core']['file'] = core.name
     (out / 'chain.json').write_text(json.dumps(metadata, indent=2) + '\n')
@@ -2096,26 +1967,15 @@ def _bundle_signature_identity(proof):
         raise ValueError('invalid bundle signature proof values') from error
 
 
-def _bundle_catalogue_identity(proof):
-    if not isinstance(proof,dict) or set(proof)!={'package','signature','preflight','source','run_id','run_attempt'}:
-        raise ValueError('invalid bundle Catalog proof schema')
-    identity = dict(proof,**{key:_bundle_signature_identity(proof[key]) for key in ('signature','preflight')})
-    try:
-        return json.dumps(identity,sort_keys=True,separators=(',',':'),allow_nan=False)
-    except (TypeError,ValueError) as error:
-        raise ValueError('invalid bundle Catalog proof values') from error
-
-
-def verify_bundle_actions(receipt,chain,ba,policy,signtool,*,catalog_maintenance=False):
-    """Read the signed native BA payload, separate from application package roles."""
+def verify_bundle_actions(receipt,chain,ba,policy,signtool):
+    """Read the signed native BA payload of the core chain."""
     owner=bundle_owner();expected=receipt.get('bootstrapper_native')
-    if not catalog_maintenance and not chain['apps'] and expected is None and 'upgrade' not in chain:
+    if expected is None and 'upgrade' not in chain:
         # Retained historical core-only receipts predate the chain minter.
         return None
     if (not isinstance(expected,dict) or set(expected)!={'name','sha256','bytes','inputs','receipt_sha256'}
             or expected['name']!=owner.ACTIONS_NAME
-            or expected['inputs']!=owner.bundle_actions_inputs([app['id'] for app in chain['apps']],
-                catalog_maintenance=catalog_maintenance)['inputs']
+            or expected['inputs']!=owner.bundle_actions_inputs([])['inputs']
             or not re.fullmatch('[0-9a-f]{64}',str(expected['receipt_sha256']))):
         raise ValueError('bundle BA native source/map differs from admitted builder receipt')
     files=list(Path(ba).rglob(owner.ACTIONS_NAME))
@@ -2127,61 +1987,6 @@ def verify_bundle_actions(receipt,chain,ba,policy,signtool,*,catalog_maintenance
     if any(proof[key]!=expected[key] for key in ('name','sha256','bytes')):
         raise ValueError('embedded BA native payload changed during signature verification')
     return proof
-
-
-def bundle_distribution_members(root, owner, distribution):
-    """Retain each authenticated external Catalog role, including non-Burn apps."""
-    result = []
-    for _, _, package, app in owner.chain_packages(distribution):
-        if app is None:
-            continue
-        path = member(root, Path(package['file']).name)
-        actual = setup_file_pin(path)
-        if any(actual[key] != package[key] for key in ('sha256', 'bytes')):
-            raise ValueError('Setup distribution member differs from its verified pin')
-        result.append(path)
-    return result
-
-
-def bundle_distribution_chain(root, owner, chain):
-    """An independently delivered app roster must project to this exact Burn chain."""
-    path = root / APP_DISTRIBUTION_CHAIN
-    if not os.path.lexists(path):
-        return chain
-    if (not path.is_file() or path.is_symlink() or path.is_junction()
-            or getattr(path.lstat(), 'st_file_attributes', 0) & 0x400 or path.stat().st_nlink != 1):
-        raise ValueError('Setup app distribution context is not an ordinary member')
-    with path.open('rb') as stream:
-        raw = stream.read((1 << 20) + 1)
-    if len(raw) > 1 << 20:
-        raise ValueError('Setup app distribution context exceeds its bound')
-    distribution = owner.read_chain_context(json.loads(raw), root)
-    physical = dict(chain)
-    physical.pop('upgrade', None)
-    if (owner.burn_chain(distribution) == distribution or
-            owner.chain_context(owner.burn_chain(distribution)) != owner.chain_context(physical)):
-        raise ValueError('Setup distribution does not project to its exact Burn chain')
-    return distribution
-
-
-def panel_contains_catalog(path, catalog):
-    # Retain overlap for matches spanning reads. Catalog metadata is bounded
-    # before this read and the caller rechecks the signed Panel's file pin.
-    overlap = b''
-    if not catalog:
-        return False
-    matches = 0
-    with path.open('rb') as stream:
-        while chunk := stream.read(1 << 20):
-            window = overlap + chunk
-            start = 0
-            while (found := window.find(catalog, start)) >= 0:
-                matches += 1
-                if matches > 1:
-                    return False
-                start = found + 1
-            overlap = window[-(len(catalog) - 1):] if len(catalog) > 1 else b''
-    return matches == 1
 
 
 # Signed Setup artifact 12407722379 from redist candidate run 39731444672,
@@ -2228,10 +2033,7 @@ def published_setup_predecessor(root, raw):
             'apps': [], 'core': core, 'variables': [], 'problems': []}
 
 
-def check_bundle(root, policy, signtool, *, signing, policy_sha256, expected_producers=None,
-                 source=None, run_id=None, run_attempt=None, installed_readback=False, catalog_document=None):
-    if catalog_document is not None and (signing or not installed_readback):
-        raise ValueError("compiled Catalog verification requires signed installed readback")
+def check_bundle(root, policy, signtool, *, signing, policy_sha256, installed_readback=False):
     if installed_readback and signing:
         raise ValueError('installed readback requires independent signed bundle verification')
     root = Path(root)
@@ -2243,8 +2045,7 @@ def check_bundle(root, policy, signtool, *, signing, policy_sha256, expected_pro
             or receipt['bundle'].get('bytes') != bundle.stat().st_size):
         raise ValueError('signed Setup bytes differ from its final receipt')
     if signing and receipt['bundle'].get('signed') is True:
-        return check_bundle(root, policy, signtool, signing=False, policy_sha256=policy_sha256,
-                            expected_producers=expected_producers, source=source, run_id=run_id, run_attempt=run_attempt)
+        return check_bundle(root, policy, signtool, signing=False, policy_sha256=policy_sha256)
     if receipt['bundle'].get('signed') is not (False if signing else True):
         raise ValueError('Setup receipt has no explicit expected signing state')
     original_chain = receipt['chain']
@@ -2259,7 +2060,7 @@ def check_bundle(root, policy, signtool, *, signing, policy_sha256, expected_pro
         chain = owner.read_chain_context(receipt['chain_context'], root)
     else:
         # Historical core-only receipts predate context. They retain the full
-        # core manifest and native signature checks; application roles need context.
+        # core manifest and native signature checks.
         chain = {'core': legacy_setup_core(receipt, owner.CORE_ID), 'apps': []}
     early = [row for row in original_chain if row['id'] == 'BeginCoreUpgrade']
     if early:
@@ -2273,55 +2074,10 @@ def check_bundle(root, policy, signtool, *, signing, policy_sha256, expected_pro
                    (pid, Path(package['file']).name, package['sha256'], package['bytes'])
                    for row, (pid, _, package, _) in zip(original_chain, expected_chain))):
         raise ValueError('Setup receipt differs from its bound package chain')
-    distribution = bundle_distribution_chain(root, owner, chain)
-    hosts = producer_hosts(distribution, expected_producers, source=source, run_id=run_id, run_attempt=run_attempt,delivery_root=root)
-    catalog_only = next((app for app in distribution['apps']
-                         if app['id'] == owner.CATALOG_ONLY_APP and distribution is not chain), None)
-    if catalog_only is None and 'catalog_opencode' in receipt:
-        raise ValueError('signed Setup Catalog proof has no separate distribution')
-    catalog_pin = None
-    upstream = {}
-    for app in distribution['apps']:
-        if 'embedded_integration' in app:
-            continue
-        path = member(root, Path(app['file']).name)
-        proof = verify(path, policy, signtool)
-        if (proof['sha256'], proof['bytes']) != (app['sha256'], app['bytes']):
-            raise ValueError('own package changed during native signature verification')
-        verify_msi_payload(path, policy, signtool, signed_container=False,
-                           expected_payload=expected_producers[app['id']]['expected_payload'],
-                           container_proof=proof)
-        if app is catalog_only:
-            catalog_signature = proof
-            host = app.get('host', {})
-            if 'preflight' not in host or 'preparation' in host or app['id'] not in hosts:
-                raise ValueError('Catalog distribution requires the exact official host and preflight')
-            expected_host = hosts[app['id']]['host']
-            observed = verify_upstream(member(root, Path(host['file']).name), expected_host, signtool)
-            upstream[app['id']] = dict(observed, input=hosts[app['id']])
-            preflight = host['preflight']
-            proof = verify(member(root, Path(preflight['file']).name), policy, signtool)
-            if any(proof.get(key) != preflight[key] for key in ('sha256', 'bytes')):
-                raise ValueError('Catalog preflight differs from its authenticated pin')
-            file_pin = setup_file_pin(path)
-            catalogue = msi_catalogue_identity(path)
-            if (catalogue['version'] != distribution['version']
-                    or catalogue['upgrade_code'] != '{8E0B8005-0E00-5720-9556-E5B984F15A96}'
-                    or not re.fullmatch(r'\{[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}\}', catalogue['product_code'])
-                    or file_pin['name'] != 'opencode-' + catalogue['version'] + '.msi'):
-                raise ValueError('Catalog MSI identity differs from the admitted OpenCode release')
-            if any(file_pin[key] != app[key] for key in ('sha256', 'bytes')) or setup_file_pin(path) != file_pin:
-                raise ValueError('Catalog MSI changed during identity readback')
-            catalog_pin = file_pin | catalogue
-            catalog_proof = dict(package=catalog_pin, signature=catalog_signature,
-                                 preflight=proof, source=source, run_id=run_id, run_attempt=run_attempt)
-            if not signing and _bundle_catalogue_identity(receipt.get('catalog_opencode')) != _bundle_catalogue_identity(catalog_proof):
-                raise ValueError('signed Setup Catalog proof differs from native verification')
     installed = None
     installed_paths = None
-    # Core and own native helpers are embedded. Official hosts and app MSIs
-    # remain external; every role is derived from the validated chain owner.
-    # Extraction parses data through the pinned WiX tool and executes no payload.
+    # The core and the early upgrade supervisor are embedded. Extraction parses
+    # data through the pinned WiX tool and executes no payload.
     with tempfile.TemporaryDirectory() as temporary:
         engine = Path(temporary) / 'engine.exe'
         run(['wix', 'burn', 'detach', bundle, '-engine', engine])
@@ -2339,25 +2095,15 @@ def check_bundle(root, policy, signtool, *, signing, policy_sha256, expected_pro
         extracted = Path(temporary) / 'containers'
         run(['wix', 'burn', 'extract', bundle, '-o', extracted, '-oba', Path(temporary) / 'ba'])
         manifest = (Path(temporary) / 'ba/manifest.xml').read_text(encoding='utf-8-sig')
-        comfy_delivery=hosts.get('comfyui',{}).get('delivery',{})
-        catalog_maintenance=(catalog_pin is not None or
-            comfy_delivery.get('identity',{}).get('distribution')=='oa-comfyui-native')
-        ba_proof=verify_bundle_actions(receipt,chain,Path(temporary)/'ba',policy,signtool,
-            catalog_maintenance=catalog_maintenance)
+        ba_proof=verify_bundle_actions(receipt,chain,Path(temporary)/'ba',policy,signtool)
         if ba_proof is not None:
             if not signing and _bundle_signature_identity(receipt.get('bootstrapper_native_signature'))!=_bundle_signature_identity(ba_proof):
                 raise ValueError('bundle BA native signature differs from final receipt')
             receipt['bootstrapper_native_signature']=ba_proof
         upgrade_path = None
-        open_code_pin = catalog_pin
-        panel_pin = None
-        panel_path = None
-        for row, (_, kind, package, app) in zip(original_chain, expected_chain):
-            role = ('upgrade-supervisor' if row['id'] == 'BeginCoreUpgrade' else 'core' if app is None else 'official-host' if package is app.get('host') else
-                    'preflight' if package is app.get('host', {}).get('preflight') else
-                    'preparation' if package is app.get('host', {}).get('preparation') else 'app-msi')
-            embedded = role in ('core', 'preflight', 'preparation', 'upgrade-supervisor')
-            paths = list(extracted.rglob(row['name'])) if embedded else [member(root, row['name'])]
+        for row, (_, kind, package, _) in zip(original_chain, expected_chain):
+            role = 'upgrade-supervisor' if row['id'] == 'BeginCoreUpgrade' else 'core'
+            paths = list(extracted.rglob(row['name']))
             if len(paths) != 1:
                 raise ValueError('signed Setup lacks its exact embedded package')
             if role == 'upgrade-supervisor':
@@ -2370,96 +2116,47 @@ def check_bundle(root, policy, signtool, *, signing, policy_sha256, expected_pro
             data = paths[0].read_bytes()
             if (hashlib.sha256(data).hexdigest(), len(data)) != (row['sha256'], row['bytes']):
                 raise ValueError('signed Setup package differs from its pinned chain')
-            if role in ('preflight', 'preparation') and member(root, row['name']).read_bytes() != data:
-                raise ValueError('embedded native helper differs from its sealed external copy')
             package['sha512'] = hashlib.sha512(data).hexdigest()
-            row.update(role=role, type=kind, embedded=embedded)
-            if installed_readback and row['id'] == 'App_opencode':
-                # The phase verifies the signed member before returning this
-                # observation; the outer release signer remains the authority.
-                open_code_pin = setup_file_pin(paths[0]) | msi_catalogue_identity(paths[0])
-                if (setup_file_pin(paths[0]) != {key:open_code_pin[key] for key in ('name','sha256','bytes')}
-                        or any(open_code_pin[key] != row[key] for key in ('sha256','bytes'))):
-                    raise ValueError('OpenCode MSI changed during identity readback')
-
-            if role == 'official-host':
-                expected_host=hosts[app['id']]['host']
-                if 'signature' in expected_host:
-                    actual=verify(paths[0],policy,signtool)
-                    if actual!=expected_host['signature']:raise ValueError('own host differs from authenticated signing transformation')
-                    upstream[app['id']]=dict(actual,input=hosts[app['id']])
-                else:
-                    upstream[app['id']] = dict(verify_upstream(paths[0], expected_host, signtool),input=hosts[app['id']])
-            else:
-                row['signature'] = verify(paths[0], policy, signtool)
-                if (row['signature']['sha256'], row['signature']['bytes']) != (row['sha256'], row['bytes']):
-                    raise ValueError('own package changed during native signature verification')
-                if role == 'core' and 'upgrade' in chain:
-                    # The command and the MSI custom action must be the same
-                    # incoming native image, including its signed bytes.
-                    if upgrade_path is None:
-                        raise ValueError('core precedes its early upgrade supervisor')
-                    owner.check_upgrade_binary('wix', paths[0], upgrade_path)
-                if role == 'core' and installed_readback:
-                    destination = Path(temporary) / 'core-readback'
-                    destination.mkdir()
-                    run(['wix', 'msi', 'decompile', paths[0], '-x', destination / 'files', '-o', destination / 'package.wxs'])
-                    runtime = [file for name, file in core_msi_files(destination) if name == 'openabstractions.exe']
-                    if len(runtime) != 1:
-                        raise ValueError('verified Setup core needs exactly one runtime')
-                    runtime_pin = setup_file_pin(runtime[0])
-                    proof = verify(runtime[0], policy, signtool)
-                    if any(proof.get(key) != runtime_pin[key] for key in ('sha256', 'bytes')) or setup_file_pin(runtime[0]) != runtime_pin:
-                        raise ValueError('Setup runtime changed during native policy verification')
-                    installed = {'core': setup_file_pin(paths[0]), 'runtime': runtime_pin}
-                    if catalog_pin is not None or any(item['id'] == 'App_opencode' for item in original_chain):
-                        panels = [file for name, file in core_msi_files(destination) if name == 'Abstraction Panel.exe']
-                        if len(panels) != 1:
-                            raise ValueError('signed Setup with OpenCode needs exactly one installed Panel')
-                        panel_path = panels[0]
-                        panel_pin = setup_file_pin(panel_path)
-                        panel_proof = verify(panel_path, policy, signtool)
-                        if any(panel_proof.get(key) != panel_pin[key] for key in ('sha256','bytes')) or setup_file_pin(panel_path) != panel_pin:
-                            raise ValueError('Setup Panel changed during native policy verification')
-                    installed_paths = (paths[0], runtime[0])
-                    if any(installed['core'][key] != row[key] for key in ('sha256', 'bytes')):
-                        raise ValueError('Setup core changed during runtime readback')
+            row.update(role=role, type=kind, embedded=True)
+            row['signature'] = verify(paths[0], policy, signtool)
+            if (row['signature']['sha256'], row['signature']['bytes']) != (row['sha256'], row['bytes']):
+                raise ValueError('own package changed during native signature verification')
+            if role == 'core' and 'upgrade' in chain:
+                # The command and the MSI custom action must be the same
+                # incoming native image, including its signed bytes.
+                if upgrade_path is None:
+                    raise ValueError('core precedes its early upgrade supervisor')
+                owner.check_upgrade_binary('wix', paths[0], upgrade_path)
+                chain['upgrade']['programs'] = owner.core_rollback_programs('wix', paths[0], historical=True)
+            if role == 'core' and installed_readback:
+                destination = Path(temporary) / 'core-readback'
+                destination.mkdir()
+                run(['wix', 'msi', 'decompile', paths[0], '-x', destination / 'files', '-o', destination / 'package.wxs'])
+                runtime = [file for name, file in core_msi_files(destination) if name == 'openabstractions.exe']
+                if len(runtime) != 1:
+                    raise ValueError('verified Setup core needs exactly one runtime')
+                runtime_pin = setup_file_pin(runtime[0])
+                proof = verify(runtime[0], policy, signtool)
+                if any(proof.get(key) != runtime_pin[key] for key in ('sha256', 'bytes')) or setup_file_pin(runtime[0]) != runtime_pin:
+                    raise ValueError('Setup runtime changed during native policy verification')
+                installed = {'core': setup_file_pin(paths[0]), 'runtime': runtime_pin}
+                installed_paths = (paths[0], runtime[0])
+                if any(installed['core'][key] != row[key] for key in ('sha256', 'bytes')):
+                    raise ValueError('Setup core changed during runtime readback')
         owner.check_manifest(manifest, chain)
         if installed_paths and any(setup_file_pin(path) != installed[key] for key, path in zip(('core', 'runtime'), installed_paths)):
             raise ValueError('Setup core or runtime changed before readback completed')
-        if catalog_document is not None:
-            if catalog_pin is None or panel_path is None or not panel_contains_catalog(panel_path, catalog_document):
-                raise ValueError('verified signed Panel does not contain the exact Catalog document')
-        if panel_path is not None and setup_file_pin(panel_path) != panel_pin:
-            raise ValueError('Setup Panel changed before readback completed')
     receipt['bundle'].update(sha256=outer_proof['sha256'], bytes=outer_proof['bytes'], signed=True)
     receipt['signatures'] = {'engine': engine_proof, 'bundle': outer_proof}
     receipt['policy_sha256'] = policy_sha256
-    if upstream:
-        receipt['upstream_signatures'] = upstream
     if signing:
-        if catalog_only is not None:
-            receipt['catalog_opencode'] = catalog_proof
         receipt_path.write_text(json.dumps(receipt, indent=2) + '\n')
-        # Match copy_chain_distribution's actual flat members. Core and the
-        # upgrade supervisor are embedded; application roles retain their
-        # external copies even when Burn also embeds a helper.
-        sums = bundle_distribution_members(root, owner, distribution) + [bundle, receipt_path]
-        if distribution is not chain:
-            sums.append(root / APP_DISTRIBUTION_CHAIN)
-            sums.append(root / 'app-chain-context.json')
-            for binding in expected_producers.values():
-                if 'delivery' in binding:
-                    delivery = binding['delivery']
-                    sums.extend(root / delivery['directory'] / item['name']
-                                for item in (delivery['binary'], *delivery['source']['parts']))
         (root / 'SHA256SUMS.setup').write_text(''.join(
-            _application_file_state(path)[1] + '  ' + path.relative_to(root).as_posix() + '\n' for path in sums))
+            _application_file_state(path)[1] + '  ' + path.relative_to(root).as_posix() + '\n'
+            for path in (bundle, receipt_path)))
     if installed_readback:
         if installed is None or setup_file_pin(bundle) != {key: receipt['bundle'][key] for key in ('name', 'sha256', 'bytes')}:
             raise ValueError('Setup changed or has no verified core runtime readback')
-        if open_code_pin is not None:
-            installed.update(opencode=open_code_pin,panel=panel_pin)
         return receipt, installed
     return receipt
 
@@ -2486,235 +2183,6 @@ def setup_installed_inputs(receipt, installed, fixture, policy, source, run_id, 
             'producer': setup_file_pin(fixture),
             'fixture': setup_file_pin(fixture.with_name('test_user_runtime.ps1')),
             'module': setup_file_pin(fixture.with_name('OAFixture.psm1'))}
-
-
-def setup_catalog_transition_inputs(previous, candidate, extension, runtime, panel, fixture, *,
-                                    source, run_id, run_attempt, version, model):
-    """Join already authenticated bundle inputs to the compiled Catalog MSI pin."""
-    if (not re.fullmatch('[0-9a-f]{40}', source or '') or type(run_id) is not int or run_id < 1
-            or type(run_attempt) is not int or run_attempt < 1
-            or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version or '')
-            or not re.fullmatch(r'openabstractions/[A-Za-z0-9][A-Za-z0-9_./:+-]{0,127}', model or '')):
-        raise ValueError('Catalog transition requires exact source, run, version and fixture model')
-
-    def file_pin(value, name):
-        if (not isinstance(value, dict) or value.get('name') != name
-                or not re.fullmatch('[0-9a-f]{64}', str(value.get('sha256')))
-                or type(value.get('bytes')) is not int or value['bytes'] <= 0):
-            raise ValueError('Catalog transition file pin differs: '+name)
-        return {key:value[key] for key in ('name','sha256','bytes')}
-
-    def bundle(value):
-        record = value['bundle']
-        name = record.get('name', '')
-        if record.get('signed') is not True or not re.fullmatch(r'OpenAbstractions-Setup-[0-9]+\.[0-9]+\.[0-9]+\.exe', name):
-            raise ValueError('Catalog transition requires an authenticated signed Setup bundle')
-        return file_pin(record, name)
-
-    def package(value):
-        if (not isinstance(value, dict) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', str(value.get('version')))
-                or value.get('upgrade_code') != '{8E0B8005-0E00-5720-9556-E5B984F15A96}'
-                or not re.fullmatch(r'\{[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}\}', str(value.get('product_code')))
-                or 'package_code' in value and not re.fullmatch(r'\{[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}\}', str(value['package_code']))):
-            raise ValueError('Catalog transition OpenCode MSI identity differs')
-        return file_pin(value, 'opencode-'+value['version']+'.msi') | {
-            key:value[key] for key in ('version','product_code','upgrade_code','package_code') if key in value}
-
-    prior_bundle, next_bundle = bundle(previous), bundle(candidate)
-    prior_app, next_app = package(previous['opencode']), package(candidate['opencode'])
-    if (next_bundle['name'] != f'OpenAbstractions-Setup-{version}.exe' or next_app['version'] != version
-            or next_bundle['sha256'] == prior_bundle['sha256'] or next_app['product_code'] == prior_app['product_code']
-            or next_app['sha256'] == prior_app['sha256']):
-        raise ValueError('Catalog transition requires distinct predecessor and candidate identities')
-    if extension != {'id':'opencode', 'file':next_app['name'], **{key:next_app[key]
-            for key in ('sha256','bytes','version','product_code','upgrade_code','package_code') if key in next_app}}:
-        raise ValueError('compiled Catalog pin differs from the authenticated signed OpenCode MSI')
-    return dict(schema=1, kind='setup-catalog-transition', source_sha=source, run_id=run_id,
-        run_attempt=run_attempt, version=version, model=model, previous_bundle=prior_bundle,
-        bundle=next_bundle, previous_opencode=prior_app, opencode=next_app,
-        runtime=file_pin(runtime,'openabstractions.exe'), panel=file_pin(panel,'Abstraction Panel.exe'),
-        fixture=setup_file_pin(fixture), verifier=setup_file_pin(Path(__file__)))
-
-
-def _admit_setup_catalog_artifact(directory, *, context, policy_source, source, run_id, run_attempt,
-                                  version, artifact_id, digest, attempt,
-                                  producer_source=None, producer_run_id=None, producer_run_attempt=None):
-    if context.parent.resolve() != directory.resolve():
-        raise ValueError('Catalog transition context must belong to its verified Setup root')
-    required, sources = application_source_policy(policy_source, source, version,
-        **({'producer_source':producer_source} if producer_source is not None else {}))
-    digest = digest.removeprefix('sha256:')
-    binding, _ = retained_application_context(directory, context, source=source, run_id=run_id,
-        artifact_id=artifact_id, artifact_name='setup-bundle-' + str(attempt),
-        artifact_digest=digest, artifact_attempt=attempt, version=version, required=required, sources=sources,
-        producer_source=producer_source,producer_run_id=producer_run_id,producer_run_attempt=producer_run_attempt)
-    if (type(run_attempt) is not int or run_attempt < 1
-            or (producer_source is not None and run_attempt != attempt)
-            or binding['run_attempt'] != (producer_run_attempt if producer_source is not None else run_attempt)):
-        raise ValueError('Catalog transition producer attempt differs from retained context')
-    return binding, dict(id=artifact_id, sha256=digest, attempt=attempt)
-
-
-def _admit_and_verify_setup_catalog_transition(previous_root, root, policy, signtool, *,
-                                                previous_intake, candidate_intake, **verification):
-    previous, prior_artifact = _admit_setup_catalog_artifact(previous_root, **previous_intake)
-    candidate, next_artifact = _admit_setup_catalog_artifact(root, **candidate_intake)
-    return signed_setup_catalog_transition(previous_root, root, policy, signtool,
-        previous_binding=previous, binding=candidate, artifacts=dict(previous=prior_artifact, candidate=next_artifact),
-        previous_version=previous_intake['version'], version=candidate_intake['version'], **verification)
-
-
-def opencode_catalog_extension(document, version):
-    """Select OpenCode's exact row beside the existing Comfy connector pin."""
-    extensions = document.get('extensions') if isinstance(document, dict) else None
-    if (not isinstance(document, dict) or document.get('schema') != 2
-            or document.get('release_tag') != 'v' + version
-            or not isinstance(extensions, list) or not 1 <= len(extensions) <= 2
-            or any(not isinstance(row, dict) or row.get('id') not in ('opencode', 'comfyui') for row in extensions)
-            or len({row['id'] for row in extensions}) != len(extensions)):
-        raise ValueError('Catalog document lacks its unique versioned OpenCode extension')
-    for row in extensions:
-        if row['id'] == 'comfyui' and (set(row) != {'id','file','sha256','bytes','version','connector_sha256','connector_bytes'}
-                or row['file'] != 'comfyui-' + version + '.msi' or row['version'] != version
-                or any(not re.fullmatch('[0-9a-f]{64}', str(row[key])) for key in ('sha256','connector_sha256'))
-                or any(type(row[key]) is not int or not 0 < row[key] < 2 << 30 for key in ('bytes','connector_bytes'))):
-            raise ValueError('Catalog ComfyUI connector projection differs')
-    rows = [row for row in extensions if row['id'] == 'opencode']
-    if len(rows) != 1:
-        raise ValueError('Catalog document lacks its unique versioned OpenCode extension')
-    return rows[0]
-
-
-def signed_setup_upgrade_opencode(root, policy, signtool, *, policy_sha256, candidate_intake, catalog_path):
-    """Receive the signed candidate Catalog without requiring an earlier Catalog."""
-    binding, artifact = _admit_setup_catalog_artifact(root, **candidate_intake)
-    if candidate_intake.get('producer_source') is None and binding['run_attempt'] != artifact['attempt']:
-        raise ValueError('signed Setup upgrade requires the exact producer attempt')
-    catalog = _application_file_state(file_boundary.ordinary_path(catalog_path, kind='file'), read_limit=1 << 20)
-    document = json.loads(catalog)
-    version = candidate_intake['version']
-    receipt, installed = check_bundle(root, policy, signtool, signing=False,
-        policy_sha256=policy_sha256, installed_readback=True, catalog_document=catalog, **binding)
-    app = installed.get('opencode')
-    if (receipt['bundle']['name'] != f'OpenAbstractions-Setup-{version}.exe'
-            or 'chain_context' not in receipt or any(row['id'] == 'App_opencode' for row in receipt['chain'])
-            or not app or app['version'] != version or 'package_code' not in app
-            or opencode_catalog_extension(document, version) != {'id': 'opencode', 'file': app['name'],
-                **{key: app[key] for key in ('sha256', 'bytes', 'version', 'product_code', 'upgrade_code', 'package_code')}}):
-        raise ValueError('signed Setup upgrade requires its exact embedded OpenCode Catalog package')
-    owner = bundle_owner()
-    chain = owner.read_chain_context(receipt['chain_context'], root)
-    distribution = bundle_distribution_chain(Path(root), owner, chain)
-    host = next(row['host'] for row in distribution['apps'] if row['id'] == 'opencode')
-    host_pin = setup_file_pin(member(root, PureWindowsPath(host['file']).name))
-    if any(host_pin[key] != host[key] for key in ('sha256', 'bytes')):
-        raise ValueError('signed Setup upgrade OpenCode Desktop host changed after verification')
-    files = validate_expected_payload(binding['expected_producers']['opencode']['expected_payload'])['files']
-    prefix = 'LocalAppDataFolder/Programs/OpenAbstractions/apps/opencode/'
-    plugin = f'plugin/{version}/'
-    # The MSI carries no OpenCode program; the guest reads the registration
-    # back through the installed OpenCode Desktop in Node mode.
-    roles = {'plugin': plugin + 'index.js', 'lifecycle': plugin + 'installer/config-lifecycle.js'}
-    members = {}
-    for role, relative in roles.items():
-        rows = [row for row in files if row['path'] == prefix + relative]
-        if len(rows) != 1:
-            raise ValueError(f'signed OpenCode MSI lacks exact {role} File identity')
-        members[role] = rows[0]
-    plugin_members = [row for row in files if row['path'].startswith(prefix + plugin)]
-    return dict(source=candidate_intake['source'], run_id=candidate_intake['run_id'], run_attempt=candidate_intake['run_attempt'],
-        artifact=artifact, version=version, host=host_pin, members=members,
-        plugin_members=plugin_members,
-        bundle={key: receipt['bundle'][key] for key in ('sha256', 'bytes', 'name')},
-        **{key: installed[key] for key in ('opencode', 'runtime', 'panel')})
-
-
-def signed_setup_catalog_transition(previous_root, root, policy, signtool, *, policy_sha256,
-                                    previous_binding, binding, artifacts, catalog_path, fixture, previous_version, version, model,
-                                    installed_result=None):
-    """Authenticate both chains and derive or receive exact ordinary-user evidence."""
-    catalog_path = Path(catalog_path)
-    catalog_document = _application_file_state(catalog_path, read_limit=1 << 20)
-    catalog_pin = dict(name=catalog_path.name, bytes=len(catalog_document),
-                       sha256=hashlib.sha256(catalog_document).hexdigest())
-    catalog = json.loads(catalog_document)
-    extension = opencode_catalog_extension(catalog, version)
-    previous, old_installed = check_bundle(previous_root, policy, signtool, signing=False,
-        policy_sha256=policy_sha256, installed_readback=True, **previous_binding)
-    candidate, installed = check_bundle(root, policy, signtool, signing=False,
-        policy_sha256=policy_sha256, installed_readback=True, catalog_document=catalog_document, **binding)
-    if (previous['bundle']['name'] != f'OpenAbstractions-Setup-{previous_version}.exe'
-            or old_installed.get('opencode', {}).get('version') != previous_version):
-        raise ValueError('verified predecessor differs from its selected policy version')
-    if not any(row['id'] == 'App_opencode' for row in previous['chain']):
-        raise ValueError('predecessor Setup does not install OpenCode')
-    if any(row['id'] == 'App_opencode' for row in candidate['chain']):
-        raise ValueError('candidate Setup must leave OpenCode to Catalog')
-    if 'opencode' not in old_installed or 'opencode' not in installed:
-        raise ValueError('signed Setup chains lack OpenCode identity readback')
-    identity = {key: binding[key] for key in ('source', 'run_id', 'run_attempt')}
-    inputs = setup_catalog_transition_inputs(
-        dict(bundle=previous['bundle'], opencode=old_installed['opencode']),
-        dict(bundle=candidate['bundle'], opencode=installed['opencode']),
-        extension, installed['runtime'], installed['panel'], fixture, version=version, model=model, **identity)
-    # The retained producer inventories were checked against the signed MSI
-    # members by check_bundle. The producer's unsigned container pin is not
-    # the signed package pin that the guest must open.
-    def opencode_files(producer_binding):
-        expected = validate_expected_payload(producer_binding['expected_producers']['opencode']['expected_payload'])
-        if not expected['files']:
-            raise ValueError('signed OpenCode MSI has no verified File inventory')
-        return [dict(row) for row in expected['files']]
-
-    inputs.update(previous_opencode_files=opencode_files(previous_binding),
-                  opencode_files=opencode_files(binding))
-    inputs.update(policy_sha256=policy_sha256, catalog=catalog_pin, artifacts=artifacts,
-                  predecessor={key: previous_binding[key] for key in ('source', 'run_id', 'run_attempt')})
-    if installed_result is None:
-        return inputs
-    return check_setup_catalog_transition(inputs, installed_result, version=version, **identity)
-
-
-def check_setup_catalog_transition(inputs, result, *, source, run_id, run_attempt, version):
-    """Verify the terminal standard-user observation before a release can use it."""
-    if (inputs.get('schema') != 1 or inputs.get('kind') != 'setup-catalog-transition'
-            or inputs.get('source_sha') != source or type(inputs.get('run_id')) is not int
-            or type(inputs.get('run_attempt')) is not int or inputs['run_id'] != run_id
-            or inputs['run_attempt'] != run_attempt or inputs.get('version') != version):
-        raise ValueError('Catalog transition source/run/attempt differs')
-    encoded = (json.dumps(inputs, sort_keys=True, separators=(',', ':'))+'\n').encode('utf-8')
-    if (result.get('result') != 'pass' or result.get('input_sha256') != hashlib.sha256(encoded).hexdigest()
-            or result.get('environment_disposition') != 'discarded'):
-        raise ValueError('Catalog transition lacks exact completed input and disposable account evidence')
-    account = result.get('account')
-    session = result.get('session')
-    if (not isinstance(account, str) or not re.fullmatch(r'S-1-5-21-(?:[0-9]+-){3}[0-9]+', account)
-            or type(session) is not int or session <= 0):
-        raise ValueError('Catalog transition requires one ordinary interactive account')
-    prior = inputs['previous_opencode']['product_code']
-    candidate = inputs['opencode']['product_code']
-    for name, candidate_state in (('before',-1),('after_burn',-1),('after_catalog',5)):
-        row = result.get(name, {})
-        if (row.get('account') != account or row.get('session') != session or row.get('elevated') is not False
-                or row.get('previous_product') != prior or row.get('candidate_product') != candidate
-                or type(row.get('candidate_state')) is not int or row['candidate_state'] != candidate_state
-                or type(row.get('previous_state')) is not int
-                or row['previous_state'] not in ((5,) if name == 'before' else (-1,5) if name == 'after_burn' else (-1,))):
-            raise ValueError('Catalog transition MSI or ordinary-user observation differs: '+name)
-        if name != 'before' and row.get('runtime_sha256') != inputs['runtime']['sha256']:
-            raise ValueError('Catalog transition did not observe the installed candidate core')
-    before, after = result['before'], result['after_catalog']
-    outcome = result.get('catalog', {})
-    if (any(type(row.get('model_exit')) is not int or row['model_exit'] != 0
-            or not isinstance(row.get('models'), list) or inputs['model'] not in row['models'] for row in (before,after))
-            or outcome.get('panel_sha256') != inputs['panel']['sha256']
-            or outcome.get('msi_sha256') != inputs['opencode']['sha256']
-            or outcome.get('transfer') != 'qualification-loopback'
-            or outcome.get('action') not in ('install','update','repair')
-            or not isinstance(outcome.get('step_id'), str) or not outcome['step_id']
-            or outcome.get('terminal_step_id') != outcome['step_id'] or outcome.get('failure') != ''):
-        raise ValueError('Catalog transition action or exact model evidence is incomplete')
-    return result
 
 
 def check_setup_installed(inputs, result, *, source, run_id, run_attempt, version):
@@ -2758,8 +2226,15 @@ def opencode_content_policy(plugin_version=None):
     npm={'url':'https://registry.npmjs.org/@msgpackr-extract/msgpackr-extract-win32-x64/-/msgpackr-extract-win32-x64-3.0.4.tgz',
          'integrity':'sha512-CmCXPQrkbwExx3j946/PtHWHbYJiCRBRDl4BlkRQcJB/YOwQxJRTpoo7aTsortjgoJ1x7opzTSxn7C+ASSLVjQ=='}
     rows={}
+    here=Path(__file__).resolve().parent
+    for path in (here/'installer_fixups.json',here.parent/'mcp-gateway/product/installer_fixups.json'):
+        if path.is_file():
+            watcher=json.loads(path.read_text(encoding='utf-8'))['opencode-official']
+            break
+    else:
+        raise FileNotFoundError('installer_fixups.json, the watcher.node pin, is missing')
     rows['LocalAppDataFolder/Programs/OpenAbstractions/apps/opencode/desktop-fix/watcher.node']={
-        'sha256':'0251ee3ba7027af84a0cb8e0c2ffa1c5989eacf21bc091f95a7c5c00cc486e12','bytes':528896,
+        'sha256':watcher['Fixed'][0],'bytes':watcher['FixedBytes'],
         'source':{'application':'opencode','repository':'https://github.com/parcel-bundler/watcher','tag':'v2.5.1',
                   'base':'664695dbb2488d53f782c3e2b8791c4c114731fb','pull':277,
                   'pull_commit':'d09df163078cd54e422c8fbacacbf0359be3f52e',
@@ -2768,7 +2243,7 @@ def opencode_content_policy(plugin_version=None):
         if not isinstance(plugin_version,str) or not re.fullmatch(r'\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?',plugin_version):
             raise ValueError('invalid selected OpenCode plugin version')
         plugin='LocalAppDataFolder/Programs/OpenAbstractions/apps/opencode/plugin/'+plugin_version+'/node_modules/@msgpackr-extract/msgpackr-extract-win32-x64/'
-        source={'application':'opencode','version':'1.18.31','lock_sha256':'004bae800738a8779a64091471e9aa09195542af844da713b6a55247aab6e412'}
+        source={'application':'opencode','version':'1.18.31','lock_sha256':'4d38d5683497c4c85ee33229956fbbd5cf1224556bbd1d5edf49384721b601a6'}
         for member,sha in [('node.abi115.node','300b188fb8c997214cb65bf1b00729da293176c7d57035e40c2f432ea384dd89'),
                            ('node.napi.node','6958541c624784dfcebfc4f3c360c57f71cfeedd0530c2393845061729081a08')]:
             rows[plugin+member]={'sha256':sha,'bytes':112640,'source':dict(source,**npm,member='package/'+member)}
@@ -2779,7 +2254,7 @@ def validate_expected_payload(expected):
     """Validate caller-owned app expectations; this object grants no authority."""
     required = {'schema', 'msi', 'files', 'binaries', 'own_pe', 'supplier_pe'}
     if (not isinstance(expected, dict) or not required <= set(expected)
-            or set(expected) - required - {'icons', 'registration', 'supplier_content_pe'}
+            or set(expected) - required - {'icons', 'registration', 'install_finish', 'supplier_content_pe'}
             or type(expected['schema']) is not int or expected['schema'] not in (1,2)
             or (expected['schema']==1 and 'supplier_content_pe' in expected)
             or (expected['schema']==2 and 'supplier_content_pe' not in expected)):
@@ -2820,6 +2295,18 @@ def validate_expected_payload(expected):
                 if not relative(row['path']) or row['path'].casefold() in paths:
                     raise ValueError('invalid or duplicate installed app path')
                 paths.add(row['path'].casefold())
+    if 'install_finish' in expected:
+        finish = expected['install_finish']
+        if ('registration' in expected or not isinstance(finish, str) or not re.fullmatch(r'ExtFile[0-9]+', finish)
+                or not any(row['id'] == finish and PurePosixPath(row['path']).suffix == '.exe'
+                           for row in expected['files'])):
+            raise ValueError('invalid extension install-finish file expectation')
+    if fixed_comfy_payload(expected):
+        finish = [row['id'] for row in expected['files']
+                  if row['path'] == COMFY_FIXED_PREFIX + 'comfyui-connector.exe']
+        if (len(finish) != 1 or expected.get('install_finish') != finish[0] or
+                any(not row['path'].startswith(COMFY_FIXED_PREFIX) for row in expected['files'])):
+            raise ValueError('fixed ComfyUI MSI requires its exact file-keyed Finish in the fixed pack')
     roles = set()
     for field, extra in (('own_pe', 'signature'), ('supplier_pe', 'pin')):
         if not isinstance(expected[field], list):
@@ -3027,7 +2514,10 @@ foreach ($scope in @('user','machine')) {
 def msi_catalogue_identity(candidate):
     """Read only the signed MSI's catalogue properties, without opening an install session."""
     import msilib
-    database = msilib.OpenDatabase(str(candidate.resolve()), msilib.MSIDBOPEN_READONLY)
+    return _msi_catalogue_properties(msilib.OpenDatabase(str(candidate.resolve()), msilib.MSIDBOPEN_READONLY))
+
+
+def _msi_catalogue_properties(database):
     result = {}
     for column, key in (('ProductCode','product_code'),('UpgradeCode','upgrade_code'),('ProductVersion','version')):
         view = database.OpenView(f"SELECT Value FROM Property WHERE Property='{column}'")
@@ -3047,6 +2537,43 @@ def msi_catalogue_identity(candidate):
     if not isinstance(package_code, str) or not re.fullmatch(r'\{[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}\}', package_code):
         raise ValueError('signed MSI lacks an exact package code')
     result['package_code'] = package_code
+    return result
+
+
+def _msi_read_rows(database, query, types, limit):
+    view = database.OpenView(query)
+    try:
+        view.Execute(None)
+        rows = []
+        while record := view.Fetch():
+            if len(rows) == limit:
+                raise ValueError('core predecessor MSI table exceeds its row limit')
+            rows.append(tuple((record.GetInteger if numeric else record.GetString)(i)
+                              for i, numeric in enumerate(types, 1)))
+        return rows
+    finally:
+        view.Close()
+
+
+def predecessor_msi_metadata(candidate):
+    """Read the exact package identity, source flags and tables without a session."""
+    import msilib
+
+    file_boundary.ordinary_path(candidate, kind='file')
+    database = msilib.OpenDatabase(str(candidate.resolve()), msilib.MSIDBOPEN_READONLY)
+    result = _msi_catalogue_properties(database)
+    summary = database.GetSummaryInformation(0)
+    template = summary.GetProperty(7)  # PID_TEMPLATE
+    if isinstance(template, bytes):
+        template = template.decode('ascii')
+    cpu = template.partition(';')[0].casefold() if isinstance(template, str) else ''
+    result['platform'] = {'x64': 'windows-x64', 'arm64': 'windows-arm64'}.get(cpu)
+    result['source_flags'] = summary.GetProperty(15)  # PID_WORDCOUNT
+    result['files'] = _msi_read_rows(database, 'SELECT `File`,`FileSize`,`Attributes`,`Sequence` FROM `File`',
+                                    (False, True, True, True), 32767)
+    result['media'] = _msi_read_rows(database, 'SELECT `DiskId`,`LastSequence`,`Cabinet`,`Source` FROM `Media`',
+                                    (True, True, False, False), 256)
+    result['streams'] = _msi_read_rows(database, 'SELECT `Name` FROM `_Streams`', (False,), 32767)
     return result
 
 
@@ -3076,12 +2603,204 @@ def final_msi_members(actual):
     return validate_msi_members(sorted(rows, key=lambda row: (row['table'], row['id'])))
 
 
+COMFY_PACKAGE_PREFIX = 'LocalAppDataFolder/Programs/OpenAbstractions/extensions/comfyui/'
+COMFY_FIXED_PREFIX = COMFY_PACKAGE_PREFIX + 'comfyui-openabstractions/'
+COMFY_FINISH_COMMAND = 'install-finish --host "[OaHostBase]"'
+EXTENSION_FINISH_CONDITION = 'OaPanel AND NOT OAHOSTCONFIG AND NOT Installed AND NOT REMOVE AND NOT UPGRADINGPRODUCTCODE'
+
+
+def fixed_comfy_payload(expected):
+    return any(row['path'].casefold().startswith(COMFY_PACKAGE_PREFIX.casefold()) for row in expected['files'])
+
+
+def app_msi_signed_name(expected):
+    """Relative name of the final container in the existing signer receipt."""
+    leaf = PurePosixPath(expected['msi']['name']).name
+    return 'signed/' + leaf if fixed_comfy_payload(expected) else leaf
+
+
+def fixed_comfy_actions_readback(rows, finish):
+    """Only the source-owned read/selection and post-commit Finish actions."""
+    actions = {
+        'SetHostConfig': ('51', 'OaHostConfig', r'[AppDataFolder]ComfyUI\config.json'),
+        'SetChosenHostConfig': ('51', 'OaHostConfig', '[OAHOSTCONFIG]'),
+        'SetHostRecords': ('51', 'OaHostRecords', r'[AppDataFolder]Comfy Desktop\installations.json'),
+        'RefuseFreshExtensionReplacement': ('19', '', 'A related integration is already installed. Resolve it before connecting.'),
+        'FindRecords': ('1', 'HostFolderAction', 'FindRecords'),
+        'FindHostFolder': ('1', 'HostFolderAction', 'FindHostFolder'),
+        'RunExtensionInstallFinish': ('82', finish, COMFY_FINISH_COMMAND),
+    }
+    actual = rows('SELECT `Action`, `Type`, `Source`, `Target` FROM `CustomAction`', 4)
+    if len(actual) != len(actions) or {key: tuple(values) for key, *values in actual} != actions:
+        raise ValueError('compiled fixed ComfyUI MSI custom action roster differs')
+
+
+def fixed_comfy_compiler_readback(rows, word_count, files, version):
+    """Compare the fixed package's compiled Windows Installer policy."""
+    upgrade_code = '{' + str(uuid.uuid5(uuid.NAMESPACE_URL, 'https://openabstractions.org/extensions/comfyui')).upper() + '}'
+    older, newer, fresh = 'WIX_UPGRADE_DETECTED', 'WIX_DOWNGRADE_DETECTED', 'OAFRESHRELATED'
+    properties = dict(rows('SELECT `Property`, `Value` FROM `Property`', 2))
+    secure = 'OAFRESHONLY;OAFRESHRELATED;WIX_DOWNGRADE_DETECTED;WIX_UPGRADE_DETECTED'
+    if (properties.get('UpgradeCode') != upgrade_code or properties.get('ProductVersion') != version
+            or properties.get('ProductLanguage') != '0' or properties.get('SecureCustomProperties') != secure
+            or any(name in properties for name in ('OAFRESHONLY', older, newer, fresh))):
+        raise ValueError('compiled fixed ComfyUI MSI upgrade properties differ')
+    expected_upgrade = {
+        (upgrade_code, '', version, '', '513', '', older),
+        (upgrade_code, version, '', '', '2', '', newer),
+        (upgrade_code, '0.0.0', '', '', '258', '', fresh),
+    }
+    upgrade = rows('SELECT `UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty` FROM `Upgrade`', 7)
+    if len(upgrade) != len(expected_upgrade) or set(upgrade) != expected_upgrade:
+        raise ValueError('compiled fixed ComfyUI MSI upgrade roster differs')
+    for constraint, wanted in (('`VersionMin` IS NULL', {older}), ('`VersionMax` IS NULL', {newer, fresh}),
+                               ('`Language` IS NULL AND `Remove` IS NULL', {older, newer, fresh})):
+        names = rows('SELECT `ActionProperty` FROM `Upgrade` WHERE ' + constraint, 1)
+        if len(names) != len(wanted) or {name for name, in names} != wanted:
+            raise ValueError('compiled fixed ComfyUI MSI upgrade NULL fields differ')
+
+    media = rows('SELECT `DiskId`, `LastSequence`, `Cabinet`, `Source` FROM `Media`', 4)
+    media_nulls = rows('SELECT `DiskId` FROM `Media` WHERE `DiskPrompt` IS NULL AND `VolumeLabel` IS NULL AND `Source` IS NULL', 1)
+    streams = rows('SELECT `Name` FROM `_Streams`', 1)
+    if (word_count != 10 or media != [('1', str(len(files)), '#cab1.cab', '')]
+            or media_nulls != [('1',)] or ('cab1.cab',) not in streams):
+        raise ValueError('compiled fixed ComfyUI MSI embedded per-user media differs')
+    members = rows('SELECT `File`, `FileSize`, `Sequence`, `Attributes` FROM `File`', 4)
+    sizes = {row['id']: row['bytes'] for row in files}
+    if (len(members) != len(sizes) or {key: int(size) for key, size, _, _ in members} != sizes
+            or {int(index) for _, _, index, _ in members} != set(range(1, len(files) + 1))
+            or any(int(flags or '0') & 0x2000 for _, _, _, flags in members)):
+        raise ValueError('compiled fixed ComfyUI MSI File source inventory differs')
+
+    title = 'OpenAbstractions for ComfyUI'
+    launch = rows('SELECT `Condition`, `Description` FROM `LaunchCondition`', 2)
+    expected_launch = {
+        ('NOT WIX_DOWNGRADE_DETECTED', 'A newer ' + title + ' is already installed.'),
+        ('OaPanel OR Installed', title + ' needs OpenAbstractions, which is not installed. Download it from '
+         'https://github.com/openabstractions/redist/releases/latest, install it, then run this installer again.'),
+        ('Installed OR (OaHostFound AND OaHostBase)', title + ' needs ComfyUI, which was not found on this account; '
+         'install it from https://www.comfy.org/download, start it once, then run this installer again.'),
+    }
+    if len(launch) != len(expected_launch) or set(launch) != expected_launch:
+        raise ValueError('compiled fixed ComfyUI MSI launch conditions differ')
+    fixed_comfy_standard_sequences_readback(rows)
+
+
+def fixed_comfy_standard_sequences_readback(rows):
+    """Exact standard actions from the pinned WiX 5.0.2 builder."""
+    standard = {
+        'FindRelatedProducts': '25', 'LaunchConditions': '100', 'ValidateProductID': '700',
+        'CostInitialize': '800', 'FileCost': '900', 'CostFinalize': '1000', 'MigrateFeatureStates': '1200',
+        'InstallValidate': '1400', 'InstallInitialize': '1500', 'RemoveExistingProducts': '1501',
+        'ProcessComponents': '1600', 'UnpublishFeatures': '1800', 'RemoveFiles': '3500', 'RemoveFolders': '3600',
+        'CreateFolders': '3700', 'InstallFiles': '4000', 'RegisterUser': '6000', 'RegisterProduct': '6100',
+        'PublishFeatures': '6300', 'PublishProduct': '6400', 'InstallFinalize': '6600',
+    }
+    custom = {
+        'RefuseFreshExtensionReplacement': ('OAFRESHONLY AND (Installed OR OAFRESHRELATED)', '26'),
+        'SetHostConfig': ('', '27'), 'SetChosenHostConfig': ('OAHOSTCONFIG', '28'),
+        'SetHostRecords': ('NOT OAHOSTCONFIG', '29'), 'FindRecords': ('', '30'),
+        'FindHostFolder': ('NOT Installed', '31'), 'RunExtensionInstallFinish': (EXTENSION_FINISH_CONDITION, '6601'),
+    }
+    cost = ('CostInitialize', 'FileCost', 'CostFinalize')
+    transaction = ('InstallValidate', 'InstallInitialize', 'InstallFinalize')
+    sequences = {
+        'InstallExecuteSequence': {name: ('', seq) for name, seq in standard.items()} | custom,
+        'InstallUISequence': {name: ('', standard[name]) for name in (*cost, 'FindRelatedProducts',
+                              'ValidateProductID', 'MigrateFeatureStates')} | {'ExecuteAction': ('', '1300')},
+        'AdminUISequence': {name: ('', standard[name]) for name in cost} | {'ExecuteAction': ('', '1300')},
+        'AdminExecuteSequence': {name: ('', standard[name]) for name in (*cost, *transaction, 'InstallFiles')}
+                               | {'InstallAdminPackage': ('', '3900')},
+        'AdvtExecuteSequence': {name: ('', standard[name]) for name in ('CostInitialize', 'CostFinalize',
+                                *transaction, 'PublishFeatures', 'PublishProduct')},
+    }
+    allowed_tables = {'Upgrade', 'LaunchCondition', 'CustomAction', 'Property', 'Binary', 'Directory',
+                      'Feature', 'FeatureComponents', 'File', 'RemoveFile', 'Component', 'Media', 'MsiFileHash',
+                      '_Validation', 'MsiDigitalCertificate', 'MsiDigitalSignature', 'MsiDigitalSignatureEx', *sequences}
+    if any(table not in allowed_tables for table, in rows('SELECT `Name` FROM `_Tables`', 1)):
+        raise ValueError('compiled fixed ComfyUI MSI has an unexpected table')
+    for table, expected in sequences.items():
+        actual = rows(f'SELECT `Action`, `Condition`, `Sequence` FROM `{table}`', 3)
+        nulls = rows(f'SELECT `Action` FROM `{table}` WHERE `Condition` IS NULL', 1)
+        always = {(name,) for name, (condition, _) in expected.items() if not condition}
+        if (len(actual) != len(expected) or {name: (condition, order) for name, condition, order in actual} != expected
+                or len(nulls) != len(always) or set(nulls) != always):
+            raise ValueError(f'compiled fixed ComfyUI MSI {table} differs')
+
+
+def fixed_comfy_removal_readback(msi, files, version):
+    """Verify the fixed package payload, uninstall rows and compiler policy."""
+    import msilib
+
+    db = msilib.OpenDatabase(str(msi), msilib.MSIDBOPEN_READONLY)
+
+    def rows(query, fields):
+        view = db.OpenView(query)
+        try:
+            view.Execute(None)
+            result = []
+            while record := view.Fetch():
+                result.append(tuple(record.GetString(index) for index in range(1, fields + 1)))
+            return result
+        finally:
+            view.Close()
+
+    directories = {key: (parent, name) for key, parent, name in
+                   rows('SELECT `Directory`, `Directory_Parent`, `DefaultDir` FROM `Directory`', 3)}
+    if any(key in directories for key, in rows('SELECT `Property` FROM `Property`', 1)):
+        raise ValueError('compiled fixed ComfyUI MSI overrides a package directory')
+
+    def target(key):
+        parts, seen = [], set()
+        while key != 'LocalAppDataFolder':
+            if key in seen or key not in directories:
+                raise ValueError('ComfyUI removal target is outside the fixed package')
+            seen.add(key)
+            key, name = directories[key]
+            parts.append(name.split(':', 1)[0].split('|')[-1])
+        return '/'.join(('LocalAppDataFolder', *reversed(parts)))
+
+    fixed = PurePosixPath(COMFY_FIXED_PREFIX)
+    expected = set()
+    parents = {}
+    for row in files:
+        path = PurePosixPath(row['path'])
+        if not path.is_relative_to(fixed):
+            raise ValueError('ComfyUI File table expectation is outside the fixed package')
+        parents[row['id']] = path.parent.as_posix()
+        expected.update(parent.as_posix() for parent in path.parents if parent.is_relative_to(fixed))
+
+    members = rows('SELECT `File`, `Component_` FROM `File`', 2)
+    components = rows('SELECT `Component`, `ComponentId`, `Directory_`, `KeyPath` FROM `Component`', 4)
+    by_component = {key: (directory, keypath) for key, _, directory, keypath in components}
+    component_ids = {guid.casefold() for _, guid, _, _ in components if guid}
+    if (len(members) != len(parents) or len(components) != len(parents) or len(component_ids) != len(parents) or
+            {key for key, _ in members} != set(parents) or len({component for _, component in members}) != len(parents)):
+        raise ValueError('ComfyUI MSI does not have one distinct file component per payload member')
+    for file_id, component in members:
+        directory, keypath = by_component.get(component, ('', ''))
+        if keypath != file_id or target(directory) != parents[file_id]:
+            raise ValueError('ComfyUI MSI file keypath or target differs from the fixed payload')
+
+    query = 'SELECT `FileKey`, `DirProperty`, `InstallMode` FROM `RemoveFile`'
+    removals = rows(query, 3)
+    nulls = rows(query + ' WHERE `FileName` IS NULL', 3)
+    if set(removals) != set(nulls) or any(mode != '2' for _, _, mode in removals):
+        raise ValueError('ComfyUI permits only unnamed empty-folder removal on uninstall')
+    if len(removals) != len(expected) or {target(directory) for _, directory, _ in removals} != expected:
+        raise ValueError('ComfyUI removal targets differ from the fixed payload directories')
+    (finish,) = (row['id'] for row in files if row['path'] == COMFY_FIXED_PREFIX + 'comfyui-connector.exe')
+    fixed_comfy_actions_readback(rows, finish)
+    fixed_comfy_compiler_readback(rows, db.GetSummaryInformation(0).GetProperty(15), files, version)
+
+
 def app_msi_readback(destination, expected, policy, signtool):
     expected=validate_expected_payload(expected)
     actual, members, extracted, tree = msi_member_readback(destination)
     identities = {str(target.resolve()).casefold() for target, _, _ in members.values()}
     if 'registration' in expected:
         extension_registration_readback(tree, expected['registration'])
+    extension_install_finish_readback(tree, expected.get('install_finish'), fixed_comfy=fixed_comfy_payload(expected))
     for field in ('files', 'binaries', 'icons'):
         if sorted(actual[field], key=lambda row: row['id']) != sorted(expected[field], key=lambda row: row['id']):
             raise ValueError('closed app MSI ' + field + ' inventory differs')
@@ -3216,6 +2935,52 @@ def extension_registration_readback(tree, expected):
             raise ValueError('compiled extension registration order differs')
 
 
+def extension_install_finish_readback(tree, file_id, *, fixed_comfy=False):
+    """Verify standalone finish runs the pinned MSI file once after commit."""
+    key = 'RunExtensionInstallFinish'
+    actions = [row for row in tree.iter() if row.tag.rsplit('}', 1)[-1] == 'CustomAction']
+    finish = [row for row in actions if row.get('Id') == key]
+    scheduled = [(seq, row) for seq in tree.iter()
+                 if seq.tag.rsplit('}', 1)[-1].endswith('Sequence')
+                 for row in seq if row.get('Action') == key]
+    if file_id is None:
+        if fixed_comfy:
+            raise ValueError('compiled fixed ComfyUI MSI requires install-finish')
+        if finish or scheduled:
+            raise ValueError('compiled MSI has an undeclared install-finish action')
+        return
+    if len(finish) != 1 or len(scheduled) != 1 or scheduled[0][0].tag.rsplit('}', 1)[-1] != 'InstallExecuteSequence':
+        raise ValueError('compiled MSI must schedule install-finish once in the execute sequence')
+    if any(row.get('Id') != key and row.get('FileRef') == file_id and 'ExeCommand' in row.attrib
+           for row in actions):
+        raise ValueError('compiled MSI has an extra action executing the install-finish file')
+    if any(row.get('Id') in ('RegisterApplication', 'RemoveApplication') for row in actions):
+        raise ValueError('compiled MSI mixes install-finish with legacy Panel registration or removal')
+    if fixed_comfy and any(row.get('Id') in ('SetRecordedHostFolder', 'FindSetupProgram', 'RunExtensionSetup')
+                           for row in actions):
+        raise ValueError('compiled fixed ComfyUI MSI has a retired host-folder action')
+    if fixed_comfy and any(row.tag.rsplit('}', 1)[-1] in ('RegistryValue', 'RemoveRegistryKey', 'SetDirectory') or
+                           row.get('Id') in ('OaExtensionId', 'OaExtensionName', 'OaSetupProgram')
+                           for row in tree.iter()):
+        raise ValueError('compiled fixed ComfyUI MSI contains a registry or directory override')
+    attributes = {'Execute': 'immediate', 'Impersonate': 'yes', **finish[0].attrib}
+    command = COMFY_FINISH_COMMAND if fixed_comfy else 'install-finish'
+    if attributes != dict(Id=key, FileRef=file_id, ExeCommand=command,
+                          Execute='immediate', Return='ignore', Impersonate='yes'):
+        raise ValueError('compiled MSI install-finish execution policy differs')
+    sequence, row = scheduled[0]
+    condition = EXTENSION_FINISH_CONDITION
+    if row.get('Condition', (row.text or '').strip()) != condition:
+        raise ValueError('compiled MSI install-finish condition differs')
+    if sum(row.get(field) is not None for field in ('Sequence', 'Before', 'After')) != 1:
+        raise ValueError('compiled MSI install-finish sequence is ambiguous')
+    finalize = next((action for action in sequence if action.tag.rsplit('}', 1)[-1] == 'InstallFinalize'), None)
+    anchor = finalize.get('Sequence', '6600') if finalize is not None else '6600'
+    number = row.get('Sequence', '')
+    if row.get('After') != 'InstallFinalize' and not (number.isdecimal() and anchor.isdecimal() and int(number) > int(anchor)):
+        raise ValueError('compiled MSI install-finish must follow InstallFinalize')
+
+
 def core_msi_files(destination):
     """Read the source-owned native core File roster from one WiX extraction."""
     # WiX also extracts Binary-table custom actions from its own pinned
@@ -3256,7 +3021,7 @@ def core_msi_files(destination):
 
 
 def verify_msi_payload(path, policy, signtool, canonical_dll=None, *, signed_container=True,
-                        expected_payload=None, container_proof=None, canonical_appmodel=None):
+                        expected_payload=None, container_proof=None, canonical_appmodel=None, _fixed_owned=False):
     if expected_payload is not None:
         expected_payload = validate_expected_payload(expected_payload)
         pin = expected_payload['msi']
@@ -3280,7 +3045,21 @@ def verify_msi_payload(path, policy, signtool, canonical_dll=None, *, signed_con
         raise ValueError('final MSI container differs from its signature proof')
     with tempfile.TemporaryDirectory() as temporary:
         destination = Path(temporary)
-        run(['wix', 'msi', 'decompile', path, '-x', destination / 'files', '-o', destination / 'package.wxs'])
+        container = path
+        if expected_payload is not None and fixed_comfy_payload(expected_payload):
+            # The authenticated Panel input uses a qualified producer path.
+            # Only its validated leaf is a private readback filename.
+            name = PurePosixPath(expected_payload['msi']['name']).name
+            version = re.fullmatch(r'comfyui-([0-9]+\.[0-9]+\.[0-9]+)\.msi', name)
+            if version is None or Path(path).name != name:
+                raise ValueError('compiled fixed ComfyUI MSI has no admitted package version')
+            # The table reader and extractor consume the same pin-checked
+            # bytes in the verifier's own directory, including after signing.
+            if not _fixed_owned:
+                container = destination / name
+                container.write_bytes(data)
+            fixed_comfy_removal_readback(container, expected_payload['files'], version[1])
+        run(['wix', 'msi', 'decompile', container, '-x', destination / 'files', '-o', destination / 'package.wxs'])
         if expected_payload is not None:
             actual = app_msi_readback(destination, expected_payload, policy, signtool)
             if Path(path).read_bytes() != data:
@@ -3313,10 +3092,45 @@ def verify_msi_payload(path, policy, signtool, canonical_dll=None, *, signed_con
 
 def sign_app_msi(path, policy, signtool, expected_payload):
     """Sign a pinned container only after its signed members pass readback."""
+    expected_payload = validate_expected_payload(expected_payload)
+    if fixed_comfy_payload(expected_payload):
+        return _sign_fixed_comfy_msi(path, policy, signtool, expected_payload)
     verify_msi_payload(path, policy, signtool, signed_container=False, expected_payload=expected_payload)
     proof = sign(path, policy, signtool)
     return verify_msi_payload(path, policy, signtool, signed_container=False,
                               expected_payload=expected_payload, container_proof=proof)
+
+
+def _sign_fixed_comfy_msi(path, policy, signtool, expected):
+    """The fresh held signing stage is the final fixed ComfyUI artifact."""
+    path = file_boundary.ordinary_path(path, kind='file')
+    name = app_msi_signed_name(expected)
+    if path.name != PurePosixPath(name).name:
+        raise ValueError('fixed ComfyUI MSI producer name differs')
+    expected_pin = expected['msi']['sha256'], expected['msi']['bytes']
+    original = _application_file_state(path)
+    if original[1:] != expected_pin:
+        raise ValueError('fixed ComfyUI MSI differs from its admitted unsigned container')
+    data = _application_file_state(path, read_limit=expected_pin[1])
+    if (hashlib.sha256(data).hexdigest(), len(data)) != expected_pin:
+        raise ValueError('fixed ComfyUI MSI changed before private signing')
+    package = path.parent / name
+    with file_boundary.fresh_output_directory(package.parent) as write:
+        write(package.name, data)
+        unsigned = _application_file_state(package)
+        verify_msi_payload(package, policy, signtool, signed_container=False,
+                           expected_payload=expected, _fixed_owned=True)
+        if unsigned[1:] != expected_pin or _application_file_state(package) != unsigned:
+            raise ValueError('the verified fixed ComfyUI MSI changed before signing')
+        proof = sign(package, policy, signtool)
+        verified = verify_msi_payload(package, policy, signtool, signed_container=False,
+                                      expected_payload=expected, container_proof=proof, _fixed_owned=True)
+        signed = _application_file_state(package)
+        if signed[1:] != (verified['sha256'], verified['bytes']):
+            raise ValueError('the final fixed ComfyUI MSI differs from its signed readback')
+        if _application_file_state(path) != original:
+            raise ValueError('the unsigned fixed ComfyUI MSI changed during signing')
+        return dict(verified, name=name)
 
 
 def smoke_build(root):
@@ -3339,41 +3153,20 @@ def smoke_build(root):
 
 def phase_main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', choices=('intake-installer-priors', 'check-installer-priors', 'prepare-tools', 'check-native-source', 'prepare-chain',
-                        'copy-chain', 'smoke-build', 'smoke-sign', 'sign-pe', 'verify-pe', 'sign-msi',
+    parser.add_argument('operation', choices=('intake-installer-priors', 'check-installer-priors', 'extract-installer-priors', 'prepare-tools', 'check-native-source', 'prepare-chain',
+                        'smoke-build', 'smoke-sign', 'sign-pe', 'verify-pe', 'sign-msi',
                         'verify-msis', 'verify-language', 'sign-bundle', 'verify-bundle', 'check-setup-installed',
-                        'verify-setup-catalog-inputs', 'check-setup-catalog-transition', 'provider-images'))
+                        'provider-images'))
     for name in ('root', 'policy', 'receipt', 'payload', 'pypi', 'npm', 'release', 'out', 'canonical'):
         parser.add_argument('--' + name, type=Path)
     parser.add_argument('--signtool')
     parser.add_argument('--github-env', type=Path)
-    parser.add_argument('--producer-bindings', type=Path)
-    parser.add_argument('--producer-context', type=Path)
-    parser.add_argument('--producer-source')
-    parser.add_argument('--producer-run-id', type=int)
-    parser.add_argument('--producer-run-attempt', type=int)
-    parser.add_argument('--artifact-id', type=int)
-    parser.add_argument('--artifact-name')
-    parser.add_argument('--artifact-digest')
     parser.add_argument('--artifact-attempt', type=int)
     parser.add_argument('--source')
     parser.add_argument('--run-id', type=int)
     parser.add_argument('--run-attempt', type=int)
     parser.add_argument('--installed-inputs', type=Path)
     parser.add_argument('--installed-result', type=Path)
-    parser.add_argument('--previous-root', type=Path)
-    parser.add_argument('--previous-policy-source', type=Path)
-    parser.add_argument('--policy-source', type=Path)
-    parser.add_argument('--previous-producer-context', type=Path)
-    parser.add_argument('--previous-artifact-id', type=int)
-    parser.add_argument('--previous-artifact-digest')
-    parser.add_argument('--previous-artifact-attempt', type=int)
-    parser.add_argument('--previous-version')
-    parser.add_argument('--previous-source')
-    parser.add_argument('--previous-run-id', type=int)
-    parser.add_argument('--previous-run-attempt', type=int)
-    parser.add_argument('--catalog-document', type=Path)
-    parser.add_argument('--model')
     parser.add_argument('--setup-fixture', type=Path)
     parser.add_argument('--version')
     parser.add_argument('--program-architecture', choices=('x64', 'arm64'))
@@ -3382,7 +3175,7 @@ def phase_main(argv):
     parser.add_argument('--program-graph', type=Path)
     parser.add_argument('--program-archive', type=Path)
     parser.add_argument('--prior-descriptor', type=Path)
-    parser.add_argument('--scope',choices=('all','native','runtime','providers','runtime-owner','apps','core'),default='all',
+    parser.add_argument('--scope',choices=('all','native','runtime','providers','runtime-owner'),default='all',
                         help='existing signing phase subset; retained inputs are verified before joining')
     parser.add_argument('--retained-signatures',type=Path)
     parser.add_argument('--native-family', action='append', choices=('facade',),
@@ -3395,6 +3188,16 @@ def phase_main(argv):
             parser.error('installer predecessor consumption requires descriptor, retained root and producer artifact attempt')
         check_installer_prior_intake(json.loads(args.prior_descriptor.read_bytes()), args.root,
             artifact_attempt=args.artifact_attempt, environment=os.environ)
+        return
+    if args.operation == 'extract-installer-priors':
+        if args.prior_descriptor is None or args.root is None or args.out is None:
+            parser.error('installer predecessor extraction requires descriptor, checked intake root and new output')
+        descriptor = json.loads(args.prior_descriptor.read_bytes())
+        archives = [args.root / str(index) / installer_prior_archive_pin(row)['name']
+                    for index, row in enumerate(descriptor['priors'])]
+        # The receipt path comes last so a reader keeps any spaces in it.
+        for receipt, digest, product in extract_installer_priors(descriptor, archives, args.out):
+            print(digest, product, receipt)
         return
     if args.operation == 'intake-installer-priors':
         if args.prior_descriptor is None or args.out is None:
@@ -3411,41 +3214,12 @@ def phase_main(argv):
         if args.native_family:
             parser.error('explicit native family and candidate roster are distinct selections')
         args.native_family = declared_native_families(args.native_roster)
-    allowed = ({'all','native','runtime','providers','runtime-owner'} if args.operation in ('sign-pe','verify-pe') else
-               {'all','apps','core'} if args.operation == 'sign-msi' else {'all'})
-    if args.scope not in allowed or (args.retained_signatures is not None and args.scope not in ('runtime','providers','runtime-owner','core') and args.operation != 'provider-images'):
+    allowed = {'all','native','runtime','providers','runtime-owner'} if args.operation in ('sign-pe','verify-pe') else {'all'}
+    if args.scope not in allowed or (args.retained_signatures is not None and args.scope not in ('runtime','providers','runtime-owner') and args.operation != 'provider-images'):
         parser.error('scope or retained signatures do not belong to this phase')
     if (args.native_family or args.native_roster) and args.operation not in ('check-native-source', 'sign-pe', 'verify-pe', 'verify-language', 'verify-msis', 'sign-msi', 'provider-images'):
         parser.error('native family does not belong to this phase')
     native_member_names(args.native_family)
-    if any(value is not None for value in (args.producer_source,args.producer_run_id,args.producer_run_attempt)) and not args.producer_context:
-        parser.error('original producer identity requires an admitted producer context')
-    admitted_context_pin = None
-    def producer_context():
-        nonlocal admitted_context_pin
-        if args.producer_context:
-            if args.producer_bindings:
-                raise ValueError('retained context and raw producer bindings are distinct inputs')
-            owner = application_context_policy()
-            version = args.version.removeprefix('v') if args.version else None
-            if args.producer_source is not None:
-                required, sources = application_source_policy(Path.cwd(),
-                    os.environ.get('CANDIDATE_SHA') or args.source, version,
-                    producer_source=args.producer_source, policy_revision=args.producer_source)
-            else:
-                required = owner.installer_scope(version)
-                _, sources = owner.selected_sources(required, version, producer_source=args.source)
-            received, admitted_context_pin = retained_application_context(args.producer_context.parent, args.producer_context,
-                source=args.source, run_id=args.run_id, artifact_id=args.artifact_id,
-                artifact_name=args.artifact_name, artifact_digest=(args.artifact_digest or '').removeprefix('sha256:'),
-                artifact_attempt=args.artifact_attempt, version=version, required=required, sources=sources,
-                producer_source=args.producer_source,producer_run_id=args.producer_run_id,
-                producer_run_attempt=args.producer_run_attempt)
-            return received
-        return dict(expected_producers=json.loads(args.producer_bindings.read_bytes()) if args.producer_bindings else None,
-                    source=args.source or os.environ.get('CANDIDATE_SHA'),
-                    run_id=args.run_id or int(os.environ.get('GITHUB_RUN_ID', '0')),
-                    run_attempt=args.run_attempt or int(os.environ.get('GITHUB_RUN_ATTEMPT', '0')))
     if args.operation == 'prepare-tools':
         prepare_tools(args.root, args.github_env)
         return 0
@@ -3456,13 +3230,9 @@ def phase_main(argv):
     if args.operation == 'smoke-build':
         smoke_build(args.root)
         return 0
-    if args.operation == 'copy-chain':
-        if args.producer_context: producer_context()
-        copy_chain_distribution(args.root / 'chain.json', args.out, args.producer_context, context_pin=admitted_context_pin)
-        return 0
     if args.operation == 'prepare-chain':
         prepare_chain(args.root, args.release, args.out, json.loads(args.policy.read_bytes()),
-                      hashlib.sha256(args.policy.read_bytes()).hexdigest(), signtool=args.signtool, **producer_context())
+                      hashlib.sha256(args.policy.read_bytes()).hexdigest())
         return 0
     policy = json.loads(args.policy.read_bytes())
     identity(policy)
@@ -3477,53 +3247,13 @@ def phase_main(argv):
         with args.out.open('x', encoding='utf-8') as stream:
             stream.write(json.dumps(images, sort_keys=True, separators=(',', ':')) + '\n')
         return 0
-    if args.operation in ('verify-setup-catalog-inputs', 'check-setup-catalog-transition'):
-        prepare = args.operation == 'verify-setup-catalog-inputs'
-        if (not all((args.previous_root, args.previous_policy_source, args.policy_source,
-                     args.previous_producer_context, args.previous_source,
-                     args.previous_run_id, args.previous_run_attempt, args.previous_version,
-                     args.previous_artifact_id, args.previous_artifact_digest, args.previous_artifact_attempt,
-                     args.catalog_document, args.setup_fixture, args.model, args.version, args.source, args.run_id,
-                     args.run_attempt, args.signtool, args.producer_context, args.artifact_id,
-                     args.artifact_digest, args.artifact_attempt))
-                or args.producer_bindings
-                or (prepare and (not args.out or args.installed_result))
-                or (not prepare and (not args.installed_result or args.out))):
-            parser.error('Catalog transition requires both retained Setup artifact contexts and an exact input or terminal operation')
-
-        terminal = None if prepare else json.loads(_application_file_state(args.installed_result, read_limit=1 << 20))
-        if not prepare and not isinstance(terminal, dict):
-            raise ValueError('Catalog transition requires an ordinary-user terminal object')
-        previous = dict(context=args.previous_producer_context, policy_source=args.previous_policy_source,
-            source=args.previous_source, run_id=args.previous_run_id, run_attempt=args.previous_run_attempt,
-            version=args.previous_version, artifact_id=args.previous_artifact_id,
-            digest=args.previous_artifact_digest, attempt=args.previous_artifact_attempt)
-        candidate = dict(context=args.producer_context, policy_source=args.policy_source, source=args.source,
-            run_id=args.run_id, run_attempt=args.run_attempt, version=args.version, artifact_id=args.artifact_id,
-            digest=args.artifact_digest, attempt=args.artifact_attempt,
-            producer_source=args.producer_source,producer_run_id=args.producer_run_id,
-            producer_run_attempt=args.producer_run_attempt)
-        value = _admit_and_verify_setup_catalog_transition(args.previous_root, root, policy, args.signtool,
-            policy_sha256=hashlib.sha256(args.policy.read_bytes()).hexdigest(),
-            previous_intake=previous, candidate_intake=candidate, catalog_path=args.catalog_document,
-            fixture=args.setup_fixture, model=args.model, installed_result=terminal)
-        if prepare:
-            with args.out.open('x', encoding='utf-8', newline='\n') as stream:
-                stream.write(json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n')
-        return 0
     if args.operation == 'check-setup-installed':
         inputs = json.loads(args.installed_inputs.read_bytes())
         expected = setup_installed_inputs({'bundle': inputs['bundle']},
-            {key: inputs[key] for key in ('core', 'runtime', 'opencode', 'panel') if key in inputs}, args.setup_fixture, args.policy,
+            {key: inputs[key] for key in ('core', 'runtime') if key in inputs}, args.setup_fixture, args.policy,
             args.source, args.run_id, args.run_attempt, args.version)
         if expected != inputs or setup_file_pin(member(root, inputs['bundle']['name'])) != inputs['bundle']:
             raise ValueError('Setup installed input producer/policy or final bundle changed')
-        if ('opencode' in inputs) != ('panel' in inputs):
-            raise ValueError('signed Setup Catalog readback is incomplete')
-        if 'opencode' in inputs:
-            path = member(root, inputs['opencode']['name'])
-            if setup_file_pin(path) | msi_catalogue_identity(path) != inputs['opencode']:
-                raise ValueError('signed Setup OpenCode identity changed before terminal validation')
         check_setup_installed(inputs, json.loads(args.installed_result.read_bytes()),
                               source=args.source, run_id=args.run_id, run_attempt=args.run_attempt, version=args.version)
         return 0
@@ -3560,20 +3290,12 @@ def phase_main(argv):
     if args.operation == 'verify-msis':
         if args.canonical is None:
             raise ValueError('verify-msis requires the canonical signed IPC DLL (--canonical)')
-        payloads, retained = {}, {}
+        retained = {}
         if (root / 'core').exists():
             targets = [member(root, 'core/abstraction-x64.msi'), member(root, 'core/abstraction-arm64.msi')]
-            chain = json.loads(msi_extracted_member(root, 'SourceDir\\apps\\chain.json').read_bytes())
-            context = producer_context()
-            producer_hosts(chain, delivery_root=root, **context)
             retained = {row['name']: row for row in verify_receipt(
                 json.loads(msi_extracted_member(root, 'SourceDir\\signatures.json').read_bytes()), policy, root,
                 policy_sha256=hashlib.sha256(args.policy.read_bytes()).hexdigest())['files']}
-            for app, binding in context['expected_producers'].items():
-                if 'expected_payload' not in binding: continue
-                payload = binding['expected_payload']
-                name = 'apps/apps/' + app + '/' + Path(payload['msi']['name']).name
-                path = member(root, name); targets.append(path); payloads[path] = payload
         else:
             targets = [member(root, 'abstraction-x64.msi'), member(root, 'abstraction-arm64.msi')]
         proofs = []
@@ -3581,10 +3303,8 @@ def phase_main(argv):
             name = Path(os.path.relpath(path, root)).as_posix()
             if retained and name not in retained:
                 raise ValueError('final MSI lacks its original signing proof')
-            proof = verify_msi_payload(path, policy, args.signtool, args.canonical,
-                expected_payload=payloads.get(path), container_proof=retained.get(name),
-                canonical_appmodel=canonical_appmodel_member(args.canonical.parent, path, args.native_family)
-                    if path not in payloads else None)
+            proof = verify_msi_payload(path, policy, args.signtool, args.canonical, container_proof=retained.get(name),
+                canonical_appmodel=canonical_appmodel_member(args.canonical.parent, path, args.native_family))
             proofs.append(dict(proof, name=name))
         args.receipt.write_text(json.dumps({'schema': 1, 'result': 'pass',
             'policy_sha256':hashlib.sha256(args.policy.read_bytes()).hexdigest(), 'files': proofs}, indent=2) + '\n')
@@ -3594,7 +3314,7 @@ def phase_main(argv):
             raise ValueError('fresh installed inputs require verify-bundle and its exact Setup fixture')
         result = check_bundle(root, policy, args.signtool, signing=args.operation == 'sign-bundle',
                      policy_sha256=hashlib.sha256(args.policy.read_bytes()).hexdigest(),
-                     installed_readback=bool(args.installed_inputs), **producer_context())
+                     installed_readback=bool(args.installed_inputs))
         if args.installed_inputs:
             receipt, installed = result
             data = setup_installed_inputs(receipt, installed, args.setup_fixture, args.policy,
@@ -3616,36 +3336,19 @@ def phase_main(argv):
                 raise ValueError('native executable inventory differs from selected producer families')
             targets.extend(selected)
     elif args.operation == 'sign-msi':
-        targets = ([] if args.scope == 'apps' else
-                   [member(root, 'core/abstraction-x64.msi'), member(root, 'core/abstraction-arm64.msi')])
+        targets = [member(root, 'core/abstraction-x64.msi'), member(root, 'core/abstraction-arm64.msi')]
         for path in targets:
             verify_msi_payload(path, policy, args.signtool, root / 'canonical/native/abstraction_ipc.dll', signed_container=False,
                 canonical_appmodel=canonical_appmodel_member(root / 'canonical/native', path, args.native_family))
-        app_targets = sorted((root / 'apps/apps').glob('*/*.msi'))
-        staged_path = root / 'apps/chain.json'
-        staged = json.loads(staged_path.read_bytes()) if staged_path.exists() else {'version': None, 'apps': []}
-        if not isinstance(staged, dict) or set(staged) != {'version', 'apps'}:
-            raise ValueError('staged app chain requires exactly version and apps')
-        context = producer_context()
-        producer_hosts(staged, delivery_root=root, **context)
-        expected = context['expected_producers'] or {}
-        by_path = {member(root, 'apps/apps/' + app['id'] + '/' + Path(app['file']).name): app['id']
-                   for app in staged['apps'] if 'embedded_integration' not in app}
-        if set(app_targets) != set(by_path):
-            raise ValueError('selected app MSI signing targets differ from producer chain')
-        app_payloads = {path: expected[by_path[path]]['expected_payload'] for path in app_targets}
-        if args.scope != 'core':targets.extend(app_targets)
     elif args.operation == 'smoke-sign':
         targets = [member(root, 'hello.exe'), member(root, 'hello.msi')]
     else:
         raise ValueError('unknown Windows signature phase')
     # Serialize targets already selected above as relative wire member names.
     proofs = []
-    if args.scope in ('runtime','providers','runtime-owner','core'):
+    if args.scope in ('runtime','providers','runtime-owner'):
         if args.retained_signatures is None:raise ValueError('split signing requires retained exact prior signatures')
-        expected = (set(native_member_names(args.native_family)) if args.scope in ('runtime','providers','runtime-owner') else
-                    {'apps/apps/' + app['id'] + '/' + Path(app['file']).name
-                     for app in staged['apps'] if 'embedded_integration' not in app})
+        expected = set(native_member_names(args.native_family))
         if args.scope == 'runtime-owner':
             for architecture, folder in (('x64', 'amd64'), ('arm64', 'arm64')):
                 expected.update(file_boundary.relative_beneath_existing(path, root).as_posix() for path in
@@ -3653,11 +3356,7 @@ def phase_main(argv):
                         scope='providers'))
         policy_sha=hashlib.sha256(args.policy.read_bytes()).hexdigest()
         retained=json.loads(args.retained_signatures.read_bytes())
-        # A native catalog delivery can have no MSI container. Its separately
-        # checked host/external signatures remain in the normal sealing owner.
-        empty=dict(schema=1,result='pass',policy_sha256=policy_sha,files=[])
-        if expected or retained != empty:
-            retained=verify_receipt(retained,policy,root,policy_sha256=policy_sha)
+        retained=verify_receipt(retained,policy,root,policy_sha256=policy_sha)
         if {row['name'] for row in retained['files']} != expected:
             raise ValueError('retained signature roster differs from earlier phase')
         for row in retained['files']:
@@ -3666,15 +3365,12 @@ def phase_main(argv):
                 raise ValueError('retained signed bytes changed before phase join')
             proofs.append(row)
     for path in targets:
-        if args.operation == 'sign-msi' and path in app_payloads:
-            proof = sign_app_msi(path, policy, args.signtool, app_payloads[path])
-        else:
-            proof = operation(path, policy, args.signtool)
-            if args.operation == 'sign-msi':
-                # This readback occurs after the final container signature.
-                proof = verify_msi_payload(path, policy, args.signtool,
-                    root / 'canonical/native/abstraction_ipc.dll', signed_container=False, container_proof=proof,
-                    canonical_appmodel=canonical_appmodel_member(root / 'canonical/native', path, args.native_family))
+        proof = operation(path, policy, args.signtool)
+        if args.operation == 'sign-msi':
+            # This readback occurs after the final container signature.
+            proof = verify_msi_payload(path, policy, args.signtool,
+                root / 'canonical/native/abstraction_ipc.dll', signed_container=False, container_proof=proof,
+                canonical_appmodel=canonical_appmodel_member(root / 'canonical/native', path, args.native_family))
         proofs.append(dict(proof, name=Path(os.path.relpath(path, root)).as_posix()))
     receipt = {'schema': 1, 'policy_sha256': hashlib.sha256(args.policy.read_bytes()).hexdigest(), 'result': 'pass', 'files': proofs}
     if args.program_architecture:
@@ -3712,8 +3408,8 @@ def main(argv=None):
         return phase_main(argv)
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
         'Hosted owner phases: prepare-tools, check-native-source, sign-pe, verify-pe, '
-        'sign-msi, verify-msis, verify-language, prepare-chain, copy-chain, sign-bundle, verify-bundle, '
-        'smoke-build, smoke-sign, verify-setup-catalog-inputs, check-setup-catalog-transition. '
+        'sign-msi, verify-msis, verify-language, prepare-chain, sign-bundle, verify-bundle, '
+        'check-setup-installed, smoke-build, smoke-sign. '
         'Use PHASE --help for its inputs. '
         'consume --help describes exact immutable producer artifact intake.'))
     parser.add_argument('operation', choices=('sign', 'verify'))

@@ -324,7 +324,7 @@ def assemble(version, platform_tag, library, package, license_file, output, *, d
 
         dist_info = f"{wheel_basename}-{version}.dist-info"
         metadata = (
-            "Metadata-Version: 2.1\n"
+            "Metadata-Version: 2.4\n"
             f"Name: {distribution}\n"
             f"Version: {version}\n"
             f"Summary: {description}\n"
@@ -343,7 +343,7 @@ def assemble(version, platform_tag, library, package, license_file, output, *, d
                 files[str(path.relative_to(stage)).replace("\\", "/")] = path.read_bytes()
         files[f"{dist_info}/METADATA"] = metadata.encode("utf-8")
         files[f"{dist_info}/WHEEL"] = wheel.encode("utf-8")
-        files[f"{dist_info}/LICENSE"] = license_file.read_bytes()
+        files[f"{dist_info}/licenses/LICENSE"] = license_file.read_bytes()
 
         record_lines = [f"{path},{record_hash(data)},{len(data)}" for path, data in sorted(files.items())]
         record_lines.append(f"{dist_info}/RECORD,,")

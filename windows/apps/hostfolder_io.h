@@ -344,6 +344,20 @@ static int is_separator(WCHAR c)
     return c == L'\\' || c == L'/';
 }
 
+/* Return the same selected host as a base without its validated subfolder.
+   A bare drive root cannot be quoted without a trailing separator. */
+static __inline int host_base_from_folder(WCHAR *folder, const WCHAR *sub)
+{
+    size_t length = wcslen(folder);
+    while (length > 3 && is_separator(folder[length - 1]))
+        folder[--length] = L'\0';
+    WCHAR *leaf = wcsrchr(folder, L'\\');
+    if (leaf == NULL || leaf <= folder + 2 || _wcsicmp(leaf + 1, sub))
+        return 0;
+    *leaf = L'\0';
+    return 1;
+}
+
 /* <path>\<sub>\ as a full path, when path is drive-absolute on a local drive
    and holds no control character; NULL otherwise. */
 static WCHAR *host_folder(const WCHAR *path, const WCHAR *sub)
@@ -420,5 +434,142 @@ static int same_folder(const WCHAR *a, const WCHAR *b, const WCHAR *name)
     free(pa);
     free(pb);
     return same;
+}
+
+/* Whether folder holds anything but folders, within MAX_DEPTH levels and
+   *remaining entries. A link, an unreadable folder or an exhausted bound
+   counts as holding something, so only a tree of empty folders reads as
+   empty. */
+static int holds_file(const WCHAR *folder, unsigned depth, size_t *remaining)
+{
+    size_t length = wcslen(folder) + MAX_PATH + 3;
+    WCHAR *pattern = calloc(length, sizeof(WCHAR)), *child = calloc(length, sizeof(WCHAR));
+    WIN32_FIND_DATAW data;
+    HANDLE find = INVALID_HANDLE_VALUE;
+    int held = 1;
+    if (pattern == NULL || child == NULL || depth > MAX_DEPTH || !*folder)
+        goto done;
+    wcscpy_s(pattern, length, folder);
+    if (!is_separator(pattern[wcslen(pattern) - 1]))
+        wcscat_s(pattern, length, L"\\");
+    wcscat_s(pattern, length, L"*");
+    find = FindFirstFileW(pattern, &data);
+    if (find == INVALID_HANDLE_VALUE) {
+        held = GetLastError() != ERROR_FILE_NOT_FOUND;
+        goto done;
+    }
+    do {
+        if (!wcscmp(data.cFileName, L".") || !wcscmp(data.cFileName, L".."))
+            continue;
+        if (*remaining == 0 || !(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+            (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+            goto done;
+        --*remaining;
+        wcscpy_s(child, length, pattern);
+        child[wcslen(child) - 1] = L'\0';
+        if (wcscat_s(child, length, data.cFileName) || holds_file(child, depth + 1, remaining))
+            goto done;
+    } while (FindNextFileW(find, &data));
+    held = GetLastError() != ERROR_NO_MORE_FILES;
+done:
+    if (find != INVALID_HANDLE_VALUE)
+        FindClose(find);
+    free(pattern);
+    free(child);
+    return held;
+}
+
+/* An application's own list of its installations: one JSON array of
+   objects. The package names each field; none is known here. */
+typedef struct {
+    const char *path_key;      /* the installation's folder */
+    const char *status_key;    /* optional: its state, which must read ready */
+    const char *ready;
+    const char *source_key;    /* optional: its source, which must not read remote */
+    const char *remote;
+    const char *address_key;   /* optional: a remote address, which must be empty */
+    const WCHAR *base;        /* optional: a folder in the installation holding sub */
+    const WCHAR *sub;
+    WCHAR *found;              /* out: the first match's <folder>[\<base>]\<sub>\ */
+} host_records;
+
+/* A top-level string field of one record; *out is NULL when the field is
+   absent or not a string. Returns 0 only when memory runs out. */
+static int record_field(const char *record, size_t size, const char *key, char **out)
+{
+    *out = NULL;
+    if (key == NULL || !*key)
+        return 1;
+    char *value = malloc(size + 1);
+    if (value == NULL)
+        return 0;
+    if (top_level(record, size, key, value) == 1)
+        *out = value;
+    else
+        free(value);
+    return 1;
+}
+
+/* object_array visitor: a record of another shape is skipped. */
+static int host_record(const char *record, size_t size, void *context)
+{
+    host_records *scan = context;
+    char *path = NULL, *status = NULL, *source = NULL, *address = NULL;
+    WCHAR *folder = NULL, *inner = NULL;
+    int ok = 0;
+    if (scan->found != NULL)
+        return 1;
+    if (!record_field(record, size, scan->path_key, &path) || !record_field(record, size, scan->status_key, &status) ||
+        !record_field(record, size, scan->source_key, &source) || !record_field(record, size, scan->address_key, &address))
+        goto done;
+    ok = 1;
+    if (path == NULL || (scan->status_key && *scan->status_key && (status == NULL || strcmp(status, scan->ready))) ||
+        (scan->source_key && *scan->source_key && source != NULL && !strcmp(source, scan->remote)) ||
+        (address != NULL && *address))
+        goto done;
+    folder = wide(path);
+    if (folder == NULL || !*folder)
+        goto done;
+    if (scan->base != NULL && *scan->base) {
+        size_t length = wcslen(folder) + wcslen(scan->base) + 2;
+        inner = calloc(length, sizeof(WCHAR));
+        if (inner == NULL) {
+            ok = 0;
+            goto done;
+        }
+        wcscpy_s(inner, length, folder);
+        if (!is_separator(inner[wcslen(inner) - 1]))
+            wcscat_s(inner, length, L"\\");
+        wcscat_s(inner, length, scan->base);
+        scan->found = host_folder(inner, scan->sub);
+    }
+    if (scan->found == NULL)
+        scan->found = host_folder(folder, scan->sub);
+done:
+    free(path);
+    free(status);
+    free(source);
+    free(address);
+    free(folder);
+    free(inner);
+    return ok;
+}
+
+/* The first ready, local installation in the list at records whose folder
+   holds sub, as <folder>[\<base>]\<sub>\; NULL when none does or the list
+   cannot be read. */
+static WCHAR *records_host_folder(const WCHAR *records, host_records *scan)
+{
+    size_t size = 0;
+    char *text = read_config(records, &size);
+    scan->found = NULL;
+    if (text == NULL)
+        return NULL;
+    if (!object_array(text, size, 256, host_record, scan)) {
+        free(scan->found);
+        scan->found = NULL;
+    }
+    free(text);
+    return scan->found;
 }
 

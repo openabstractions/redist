@@ -26,6 +26,11 @@ def clean_git_environment(environment=None):
             if key.upper() not in _REPOSITORY_OVERRIDES}
 
 
+def hidden_index_entries(roster):
+    """Detect skip-worktree and assume-unchanged in a NUL-delimited ls-files -v roster."""
+    return any(row.startswith(b'S ') or row[:1].islower() for row in roster.split(b'\0'))
+
+
 def with_git_environment(environment=None, **overrides):
     result = clean_git_environment(environment)
     result.update(overrides)
@@ -45,6 +50,18 @@ def source_git_environment(environment=None):
                   GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_COUNT='2',
                   GIT_CONFIG_KEY_0='core.fsmonitor', GIT_CONFIG_VALUE_0='false',
                   GIT_CONFIG_KEY_1='core.hooksPath', GIT_CONFIG_VALUE_1=os.devnull)
+    return result
+
+
+def fixture_git_environment(environment=None):
+    """A test fixture repository's Git: source isolation plus a fixed identity.
+
+    The caller's GIT_DIR, GIT_CONFIG_* and global config never reach the
+    fixture (0.8.1 F52), and commits sign as a fixed test author.
+    """
+    result = source_git_environment(environment)
+    result.update(GIT_AUTHOR_NAME='OA Test', GIT_AUTHOR_EMAIL='test@openabstractions.invalid',
+                  GIT_COMMITTER_NAME='OA Test', GIT_COMMITTER_EMAIL='test@openabstractions.invalid')
     return result
 
 

@@ -69,6 +69,8 @@ PACKAGES = {
         "url": NUGET + "wix/5.0.2/wix.5.0.2.nupkg",
         "bytes": 4587200,
         "sha256": "f30ef0c74e2a986126539c5780be93ac24e8136eaf723b1937b26272703ae173",
+        # BurnManifest.EngineVersion emitted by the pinned compiler (aa65968).
+        "burn_engine_version": "5.0.2.0",
         "env": "WIX_SOURCE",
     },
     "WixToolset.UI.wixext": {

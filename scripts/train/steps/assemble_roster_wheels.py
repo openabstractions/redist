@@ -1,6 +1,6 @@
 import argparse, os, pathlib, subprocess, sys
 sys.path.insert(0, 'scripts')
-from app_assets import python_package_pins
+from wheel_inputs import python_package_pins
 from py_wheels import NATIVE_FAMILIES, check
 parser = argparse.ArgumentParser()
 parser.add_argument('--version', help='explicit train version; omitted preserves legacy wheel assembly')

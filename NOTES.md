@@ -1,52 +1,39 @@
-OpenAbstractions 0.8.1 includes the shared runtime, the Panel and tools built
+OpenAbstractions 0.9.0 includes the shared runtime, the Panel and tools built
 from pinned module versions. Release assets and installation steps are listed below.
 
-[Windows Setup](https://github.com/openabstractions/redist/releases/download/v0.8.1/OpenAbstractions-Setup-0.8.1.exe)
-· [All release assets](https://github.com/openabstractions/redist/releases/tag/v0.8.1)
-· [SHA256SUMS](https://github.com/openabstractions/redist/releases/download/v0.8.1/SHA256SUMS)
+[Windows Setup](https://github.com/openabstractions/redist/releases/download/v0.9.0/OpenAbstractions-Setup-0.9.0.exe)
+· [All release assets](https://github.com/openabstractions/redist/releases/tag/v0.9.0)
+· [SHA256SUMS](https://github.com/openabstractions/redist/releases/download/v0.9.0/SHA256SUMS)
 
-## Release 0.8.1
+## Release 0.9.0
 
-Changes since 0.8.0.
+Changes since 0.8.1. 0.9.0 ships for Windows and macOS. Linux packages come
+with 0.9.1.
 
-- **Use local models in OpenCode with fewer interruptions.** Prompt caches survive
-  interrupted turns, plan reminders retain their cached prefix, and title requests
-  can run beside a conversation using a small available model. A request for an
-  exact model alias reaches that model or reports why it cannot be used.
-- **Choose the chat that receives a message.** When several chats are open, the
-  sender can choose the destination. Peer-started turns use reply-only OA tools.
-  Codex wake pointers keep replies bound to the intended top-level chat and retain
-  recent tickets long enough for the receiver to read them.
-- **See clearer permission prompts.** Prompts retain the program's drive and
-  folder, show the server address, and provide accessible names and reading order.
-  Changes to application rights use the person-facing approval flow.
-- **Repair installation and scope changes.** Setup repairs OA records when moving
-  between **Just me** and **Everyone**. Integration installers locate the Panel,
-  name a failed step and configure installed OpenCode Desktop without bundling its
-  CLI. Catalog upgrades select the core features their integrations need.
-- **Download with the same checks across applications.** Credentials are scoped
-  to HTTPS and their origin. Downloads honor refused hosts, including application
-  downloads. The service can run up to three jobs at once, reuse proven bytes and
-  collect failed or cancelled partials.
-- **Find the next action in the Panel.** Connections, Catalog, Models, Permissions,
-  Activity and Apps explain failures and available remedies. Models that do not fit
-  the selected drive remain unselected, and connection pages identify missing setup.
-- **Keep runtime work alive.** The runtime outlives a starter whose Windows job
-  prevents breakaway. Opening sandboxed OpenCode avoids repeating its npm startup
-  wait.
-- **Get useful client errors.** Logging clients report why an unbound destination
-  could not receive their messages when closing.
+- **Install engines and app integrations on their own.** Setup installs the
+  runtime and the Panel. The Lemonade and PyTorch engines come from their
+  provider releases as `OpenAbstractions-Lemonade-0.9.0.msi` and
+  `OpenAbstractions-PyTorch-0.9.0.msi`. The ComfyUI and OpenCode integrations are
+  attached to this release. The Panel's Catalog installs each of them. An
+  application that adopts OA can bring the runtime along in its own installer.
+- **Connect apps through an OpenAI-compatible address.** The Panel shows the
+  address and copies it for the app you are connecting.
+- **Keep models on a NAS.** Models can be read from a NAS share and removed from
+  this PC while they stay available there.
+- **Message agents across chats.** Claude, Codex and OpenCode chats send each
+  other messages and answer questions through OA.
+- **Keep chats connected through an update.** Open agent chats reconnect by
+  themselves after an OA upgrade.
+- **See unexpected permission changes.** When saved permissions change outside
+  OA, the Panel's Activity page reports "Permissions changed unexpectedly".
 
 ### Application and SDK changes
 
-- Provider listings expose product standing computed from the shipped declaration.
-- App Model open handles expose pending and terminal states. The applications
-  interface carries `wait_ms`, `question` and `handle`; describe can read an open
-  handle's state. Edits carry the expected revision.
-- Go, Python and JavaScript storage clients add verified read and write helpers.
-  Python and Rust transfers accept a per-call budget.
-- The facade's client dependency closure uses client and shared input-profile
-  packages. Its existing public Go entry points remain available.
+- Client packages are published to PyPI (`abstraction-rights`, `abstraction-job`,
+  `abstraction-config`, `abstraction-download` and `abstraction-ipc`) and to npm
+  under `@openabstractions`. `@openabstractions/ipc` installs its native library
+  for your platform as an optional dependency.
+- Go modules are tagged `v0.9.0`.
 
 **Known limits.** **Remove** cannot delete files that require Administrator
 access. On Windows, an ordinary runtime host starts when an application needs it;
@@ -71,7 +58,7 @@ pins.
 
 ## Candidate build targets
 
-[`tools.tsv`](https://github.com/openabstractions/redist/blob/v0.8.1/tools.tsv) names the module versions and packages consumed by the
+[`tools.tsv`](https://github.com/openabstractions/redist/blob/v0.9.0/tools.tsv) names the module versions and packages consumed by the
 build workflow. These are workflow build targets, not a promise that every optional
 program appears in a final asset; installer feature selection can omit optional
 components.
@@ -91,19 +78,19 @@ configuration.
 
 ## Installing
 
-**Windows.** Compare `OpenAbstractions-Setup-0.8.1.exe` with `SHA256SUMS`, then
+**Windows.** Compare `OpenAbstractions-Setup-0.9.0.exe` with `SHA256SUMS`, then
 run it. Setup installs the runtime and the Panel. The Panel's Apps Catalog
-installs OpenCode through its official installer and adds the OpenAbstractions
-integration to an existing ComfyUI. Install ComfyUI from its official source
-first. `opencode-0.8.1.msi` and `comfyui-0.8.1.msi` are the integration packages
+installs the engines, installs OpenCode through its official installer and adds
+the OpenAbstractions integration to an existing ComfyUI. Install ComfyUI from its official source
+first. `opencode-0.9.0.msi` and `comfyui-0.9.0.msi` are the integration packages
 the Catalog uses; they are also attached to the release.
 
 OpenAbstractions downloads the `pytorch-*-inputs.zip` and `pytorch-*-source.zip`
 files, their manifest and the `vc-runtime-*.zip` when needed. These support files
 need no manual installation.
 
-The direct core installers are `abstraction-0.8.1-x64.msi` and
-`abstraction-0.8.1-arm64.msi`. For an MSI, the default *Just me* scope installs under
+The direct core installers are `abstraction-0.9.0-x64.msi` and
+`abstraction-0.9.0-arm64.msi`. For an MSI, the default *Just me* scope installs under
 `%LOCALAPPDATA%\Programs\OpenAbstractions` without administrator rights.
 *Everyone* installs under `%ProgramFiles%\OpenAbstractions` and requires
 elevation. Programs live in `tools\`; runnable examples live in `examples\`.
@@ -119,11 +106,7 @@ user requests start the runtime host detached; Windows does not restart that
 host automatically after a crash. The next request starts it again. Uninstall through
 Windows' installed-apps settings or `msiexec /x <package.msi>`.
 
-**Linux.** Unpack the tarball for your architecture and run its `install.sh`.
-It installs `openabstractions` under `~/.local/bin` and the uninstaller and manifest
-under `~/.local/share/abstraction`. It does not edit shell profiles; follow its
-PATH guidance if needed. The background runtime needs a systemd user manager;
-the installer reports when it is unavailable.
+**Linux.** 0.9.0 carries no Linux package. Linux packages come with 0.9.1.
 
 **macOS.** When attached to the release, the universal `.pkg` carries both
 x86_64 and arm64 programs and installs for the current user. Consult the
@@ -132,15 +115,15 @@ not mean a package was signed, notarised or attached.
 
 ## Checking what you downloaded
 
-Download [SHA256SUMS](https://github.com/openabstractions/redist/releases/download/v0.8.1/SHA256SUMS)
-beside the 0.8.1 assets. In that folder:
+Download [SHA256SUMS](https://github.com/openabstractions/redist/releases/download/v0.9.0/SHA256SUMS)
+beside the 0.9.0 assets. In that folder:
 
     sha256sum -c --ignore-missing SHA256SUMS
 
 In PowerShell, a single-file comparison can use:
 
-    (Get-FileHash OpenAbstractions-Setup-0.8.1.exe -Algorithm SHA256).Hash.ToLower()
-    Select-String -SimpleMatch OpenAbstractions-Setup-0.8.1.exe -Path SHA256SUMS
+    (Get-FileHash OpenAbstractions-Setup-0.9.0.exe -Algorithm SHA256).Hash.ToLower()
+    Select-String -SimpleMatch OpenAbstractions-Setup-0.9.0.exe -Path SHA256SUMS
 
 Checksums establish agreement with the published checksum file, not independent
 proof of origin. Signing, notarisation, attached assets and platform verification

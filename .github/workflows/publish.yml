@@ -1,4 +1,5 @@
 name: publish qualified native Python wheels
+run-name: publish ${{ inputs.version }} [oa-job:${{ inputs.publish_intent }}]
 
 # An owner dispatches this with the exact redist candidate source. No push,
 # release event or scheduled run can spend the PyPI publisher identity.
@@ -20,6 +21,21 @@ on:
       candidate_attempt:
         description: Current candidate run attempt (earlier successful wheel jobs may be retained)
         required: true
+        type: string
+      publish_intent:
+        description: Journaled v5 publication intent
+        type: string
+      environment_id:
+        description: Preflight pypi deployment environment ID
+        type: string
+      environment_sha256:
+        description: Preflight pypi deployment protection digest
+        type: string
+      wheel_set_sha256:
+        description: Preflight SHA-256 of sorted SHA256SUMS of qualified wheels
+        type: string
+      deadline:
+        description: Deadline of the journaled public window in UTC
         type: string
 
 concurrency:
@@ -57,12 +73,27 @@ jobs:
           CANDIDATE_SOURCE: ${{ inputs.candidate_source }}
           CANDIDATE_ATTEMPT: ${{ inputs.candidate_attempt }}
           RELEASE_VERSION: ${{ inputs.version }}
+          PUBLISH_INTENT: ${{ inputs.publish_intent }}
+          EXPECTED_ENVIRONMENT_ID: ${{ inputs.environment_id }}
+          EXPECTED_ENVIRONMENT_SHA256: ${{ inputs.environment_sha256 }}
+          WHEEL_SET_SHA256: ${{ inputs.wheel_set_sha256 }}
         run: |
+          if [[ -n "$PUBLISH_INTENT" ]]; then
+            [[ "$PUBLISH_INTENT" =~ ^[0-9a-f]{32}$ && "$WHEEL_SET_SHA256" =~ ^[0-9a-f]{64}$ ]]
+            [[ "$CANDIDATE_SOURCE" == "$GITHUB_SHA" && "$GITHUB_REF" == "refs/heads/release/${RELEASE_VERSION#v}" ]]
+            python3 scripts/pypi_publish.py check-environment --repo "$GH_REPO" \
+              --environment-id "$EXPECTED_ENVIRONMENT_ID" --environment-sha256 "$EXPECTED_ENVIRONMENT_SHA256"
+          fi
           python3 scripts/pypi_publish.py \
             --repo "$GH_REPO" --run "$CANDIDATE_RUN" \
             --attempt "$CANDIDATE_ATTEMPT" --source "$CANDIDATE_SOURCE" \
             --version "$RELEASE_VERSION" --output dist \
             --environment-output "$GITHUB_OUTPUT"
+          if [[ -n "$PUBLISH_INTENT" ]]; then
+            export LC_ALL=C
+            actual=$(sha256sum dist/*.whl | sha256sum)
+            [[ "${actual%% *}" == "$WHEEL_SET_SHA256" ]]
+          fi
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         id: verified_wheels
         with:
@@ -116,6 +147,17 @@ jobs:
         run: |
           python3 scripts/pypi_publish.py check-environment --repo "$GH_REPO" \
             --environment-id "$ENVIRONMENT_ID" --environment-sha256 "$ENVIRONMENT_SHA256"
+      - name: check the journaled public window
+        if: inputs.publish_intent != ''
+        shell: python
+        env:
+          DEADLINE: ${{ inputs.deadline }}
+        run: |
+          from datetime import datetime, timezone
+          import os
+          deadline = datetime.fromisoformat(os.environ['DEADLINE'])
+          if deadline.utcoffset().total_seconds() != 0 or datetime.now(timezone.utc) >= deadline:
+              raise SystemExit('journaled public window has expired')
       - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
         with:
           packages-dir: dist/

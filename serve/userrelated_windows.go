@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -42,6 +43,10 @@ func installedCoreProducts() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Windows Installer keeps the enumeration's position per thread and
+	// answers ERROR_INVALID_PARAMETER (87) to a nonzero index on another one.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	var codes []string
 	for index := uint32(0); ; index++ {
 		var code [39]uint16

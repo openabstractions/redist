@@ -1,29 +1,24 @@
 #!/usr/bin/env python3
 """Build "OpenAbstractions Setup", the WiX Burn bundle (installer/apps/bundle.wxs).
 
-The distribution file names the core and independent Catalog packages with
-their SHA-256 and size pins. Preview and release use the same command, which
-projects the core-only Burn chain and owns the Setup theme:
+The chain file names the core package with its SHA-256 and size pin. The
+core Setup chain carries no application package: each app ships its own
+installer. Preview and release use the same command, which owns the Setup
+theme:
 
   {"version": "X.Y.Z",
    "core": {"file": "abstraction-x64.msi", "sha256": "...", "bytes": N},
-   "apps": [{"id": "comfyui", "title": "ComfyUI with OA",
-             "file": "comfyui-X.Y.Z.msi", "sha256": "...", "bytes": N,
-             "download_url": "https://..."}]}
+   "apps": []}
 
 A relative file is relative to the chain file. Every package is checked
-against its pin before anything is built, and the core must carry its
-LemonadeImage feature with lemonaded.exe, which Setup's picture plan
-installs; a core built without the lemonadeimage source is refused, and so
-is a core declaring a picture engine feature without every file payload.tsv
-gives it. Applications are added through the Panel Catalog and retain their
-independent installation and removal ownership.
+against its pin before anything is built, and a core carrying a catalog app
+or engine is refused: each installs from its own installer
+(installer/catalog_components.json, installer/engines/).
 
 BAFunctions plans no predecessor-bundle restore. Burn appends the related
 bundle's uninstall after the chain; each MSI owns rollback before its commit.
 The core's afterInstallFinalize upgrade removal keeps the predecessor on a
-precommit failure. A later application failure keeps the committed new core,
-with the vital application failure reported by Setup.
+precommit failure.
 
 The theme is the standard bootstrapper's HyperlinkTheme, read from the pinned
 WixToolset.Bal.wixext 5.0.2 extension DLL given by --bal-ext. Setup suppresses
@@ -44,8 +39,8 @@ computer: the bundle installs its core per-machine, and Windows Installer
 cannot upgrade an OpenAbstractions installed per-user, so it reports one and
 exits 1.
 
-Every chain requires the admitted native inputs. Core-only chains use the same
-BAFunctions chain-token minter with an empty application map.
+Every chain requires the admitted native inputs. The BAFunctions chain-token
+minter carries an empty application map.
 
 Without arguments, prints this text.
 """
@@ -55,7 +50,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -70,9 +64,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE.parent.parent / 'scripts'))
-from build_app import APP_ID, MSI_VERSION, SHA256  # noqa: E402
+from build_app import MSI_VERSION, SHA256  # noqa: E402
 from wix_packages import PACKAGES, embedded_wixlib  # noqa: E402
-from file_boundary import EXTENDED_MARKERS, ordinary_path, plain_path, relative_beneath_existing  # noqa: E402
+from file_boundary import plain_path, relative_beneath_existing  # noqa: E402
 
 # WixToolset.Bal.wixext 5.0.2, the extension the owner consented to
 # (2026-10-06): the NuGet package and the extension DLL inside it, as
@@ -115,6 +109,11 @@ STRINGS = {
 REMOVE_CAPTION = "To remove it, open Settings > Apps > Installed apps."
 INSTALL_HEADING = "Install OpenAbstractions"
 INSTALL_TEXT = "The services your apps share, such as models, downloads and permissions."
+CORE_INSTALLED_VARIABLE = "OaCoreInstalled"
+REPAIR_INSTALLED_BUTTON = "OaRepairInstalledButton"
+PICTURE_UPGRADE_NOTICE = ("Picture engines now install separately. Your models stay. "
+                          "Get your engine from the Catalog after this update.")
+PICTURE_UPGRADE_VARIABLE = "OaPictureUpgradeNotice"
 SUCCESS_CAPTION = "Add apps from the Catalog in OpenAbstractions."
 # The success page's own controls (bundle-actions/actions.h): Finish, and
 # the ticked box that opens OpenAbstractions when Setup closes.
@@ -125,9 +124,6 @@ SUCCESS_CAPTION = "Add apps from the Catalog in OpenAbstractions."
 WINDOW_ICON = "openabstractions.ico"
 WINDOW_CAPTION = "[WixBundleName]"
 FINISH = "Finish"
-# The OpenCode preflight's one command line: --quiet when Setup shows no UI.
-PREFLIGHT_QUIET = ("WixBundleUILevel < 3", "--quiet")
-PREFLIGHT_PASSIVE = ("WixBundleUILevel = 3", "--passive")
 FINISH_BUTTON = "OaFinishButton"
 OPEN_CHECKBOX = "OaOpenCheckbox"
 OPEN_TEXT = "Open OpenAbstractions"
@@ -142,10 +138,6 @@ BAL = "http://wixtoolset.org/schemas/v4/wxs/bal"
 THM = "http://wixtoolset.org/schemas/v4/thmutil"
 BURN = "http://wixtoolset.org/schemas/v4/2008/Burn"
 CORE_ID = "OpenAbstractions"
-PACKAGE_GROUP = "ShowcaseApplications"
-# Text Burn or the theme would read as a variable, a localization string or a
-# preprocessor value is refused in an application title.
-TITLE = re.compile(r"(?!.*(\[|\]|[#!$]\())[^\x00-\x1f<>&]{1,64}\Z")
 # The Options page controls the standard theme gives the install folder, which
 # this bundle has none of: every package chooses its own folder.
 FOLDER_CONTROLS = {"InstallFolder", "BrowseButton"}
@@ -291,53 +283,14 @@ def sha512(path: Path) -> str:
     return digest.hexdigest()
 
 
-def variable(app_id: str) -> str:
-    """The bundle variable an application's checkbox sets."""
-    return "InstallApp_" + app_id.replace("-", "_")
-
-
-def package_id(app_id: str) -> str:
-    return "App_" + app_id.replace("-", "_")
-
-
-CATALOG_ONLY_APP = "opencode"
-
-
-def app_install_condition(app_id: str) -> str:
-    return "0" if app_id == CATALOG_ONLY_APP else variable(app_id) + " = 1"
-
-
-def preview_catalog_document(folder, version, *, built=False):
-    """The local-package owner adds its freshly built OpenCode MSI after admission."""
-    path = ordinary_path(Path(folder) / 'adopter_assets.json', kind='file')
-    with path.open('rb') as stream:
-        raw = stream.read((1 << 20) + 1)
-    value = json.loads(raw) if len(raw) <= 1 << 20 else None
-    if (not isinstance(value, dict) or value.get('schema') != 2 or value.get('release_tag') != 'v' + version
-            or not isinstance(value.get('apps'), list) or not isinstance(value.get('extensions', []), list)):
-        raise ValueError('preview Catalog needs its schema-2 package pins for this version')
-    extensions = value.get('extensions', [])
-    if any(not isinstance(row, dict) or 'id' not in row for row in extensions):
-        raise ValueError('preview Catalog extension descriptor differs')
-    opencode = [row for row in extensions if row['id'] == CATALOG_ONLY_APP]
-    if len(opencode) != int(built) or (built and (opencode[0].get('file') != 'opencode-' + version + '.msi'
-                                                 or opencode[0].get('version') != version)):
-        raise ValueError('preview Catalog OpenCode descriptor differs from its producer stage')
-    return value
-
-
 def bundle_actions_inputs(app_ids: list[str], *, catalog_maintenance: bool = False) -> dict:
-    """Source-only native inputs; selected IDs precede final MSI/container hashes.
+    """Source-only native inputs, fixed before final MSI/container hashes.
 
-    Every potential role ID is from this same chain owner. The manifest receiver
-    still requires exactly the actual roles; absent potential roles never execute.
+    The core Setup chain carries no application, so app_ids is empty and the
+    native application map holds no row.
     """
-    if (type(catalog_maintenance) is not bool or not isinstance(app_ids, list) or not 0 <= len(app_ids) <= 16
-            or any(not isinstance(app, str) or not APP_ID.fullmatch(app) for app in app_ids)
-            or len({variable(app) for app in app_ids}) != len(app_ids)):
-        raise ValueError("bundle actions require a closed ordered list of unique app IDs")
-    rows = [{"id": app, "variable": variable(app), "packages": [prefix + app.replace('-', '_')
-             for prefix in ('App_', 'Host_', 'Preflight_', 'Preparation_')]} for app in app_ids]
+    if type(catalog_maintenance) is not bool or app_ids != []:
+        raise ValueError("bundle actions map no application; the core Setup chain carries none")
     core = HERE.parent / 'abstraction.wxs'
     if core.is_symlink() or core.is_junction() or not core.is_file() or core.stat().st_nlink != 1:
         raise ValueError('canonical core feature source is missing or linked')
@@ -354,15 +307,12 @@ def bundle_actions_inputs(app_ids: list[str], *, catalog_maintenance: bool = Fal
         raise ValueError('canonical core feature roster differs')
     header = "// Generated by build_bundle.bundle_actions_inputs; no package hashes.\n"
     header += "static const OA_BUNDLE_APP OA_BUNDLE_APPS[] = {\n"
-    if not rows:
-        header += '    {NULL, {NULL, NULL, NULL, NULL}, FALSE},\n'
-    for row in rows:
-        header += '    {L"' + row['variable'] + '", {' + ', '.join('L"' + name + '"' for name in row['packages']) + '}, ' + ('TRUE' if row['id'] == 'opencode' else 'FALSE') + '},\n'
-    header += "};\nstatic const SIZE_T OA_BUNDLE_APP_COUNT = " + str(len(rows)) + ";\n"
-    header += "static const BOOL OA_BUNDLE_OPENCODE_CATALOG_ONLY = " + (
-        "TRUE" if CATALOG_ONLY_APP in app_ids else "FALSE") + ";\n"
+    header += '    {NULL, {NULL, NULL, NULL, NULL}, FALSE},\n'
+    header += "};\nstatic const SIZE_T OA_BUNDLE_APP_COUNT = 0;\n"
     header += "static const BOOL OA_BUNDLE_CATALOG_MAINTENANCE = " + (
         "TRUE" if catalog_maintenance else "FALSE") + ";\n"
+    header += f'static const WCHAR OA_PICTURE_UPGRADE_NOTICE[] = L"{PICTURE_UPGRADE_NOTICE}";\n'
+    header += f'static const WCHAR OA_PICTURE_UPGRADE_VARIABLE[] = L"{PICTURE_UPGRADE_VARIABLE}";\n'
     header += 'static const OA_BUNDLE_CORE_FEATURE OA_BUNDLE_CORE_FEATURES[] = {\n'
     for row in features:
         header += '    {L"' + row['id'] + '", ' + ('TRUE' if row['default'] else 'FALSE') + '},\n'
@@ -375,7 +325,7 @@ def bundle_actions_inputs(app_ids: list[str], *, catalog_maintenance: bool = Fal
         digest, size = sha256_and_size(path)
         sources[name] = {"sha256": digest, "bytes": size}
     digest, size = sha256_and_size(core)
-    inputs = {"sources": sources, "map": rows, "catalog_maintenance": catalog_maintenance,
+    inputs = {"sources": sources, "map": [], "catalog_maintenance": catalog_maintenance,
               "core_features": {'sha256': digest, 'bytes': size, 'features': features},
               "map_header_sha256": hashlib.sha256(header.encode()).hexdigest()}
     return {"schema": 1, "inputs": inputs, "header": header, "output": ACTIONS_NAME}
@@ -408,7 +358,7 @@ def check_bundle_actions(chain: dict, dll: Path, receipt_path: Path, receipt_sha
     if len(raw) > 1 << 20 or hashlib.sha256(raw).hexdigest() != receipt_sha256:
         raise ValueError("bundle action receipt differs from admitted bytes")
     receipt = json.loads(raw)
-    expected = bundle_actions_inputs([app['id'] for app in chain['apps']], catalog_maintenance=catalog_maintenance)
+    expected = bundle_actions_inputs([], catalog_maintenance=catalog_maintenance)
     if (not isinstance(receipt, dict) or set(receipt) != {'schema', 'inputs', 'native'}
             or receipt['schema'] != 1 or receipt['inputs'] != expected['inputs']
             or not isinstance(receipt['native'], dict) or set(receipt['native']) != {'name', 'sha256', 'bytes'}
@@ -422,42 +372,11 @@ def check_bundle_actions(chain: dict, dll: Path, receipt_path: Path, receipt_sha
 
 
 def chain_packages(chain: dict):
-    """The existing flat chain, including an app's optional official host."""
-    for app in chain["apps"]:
-        if "preflight" in app.get("host", {}):
-            yield "Preflight_" + app["id"].replace("-", "_"), "ExePackage", app["host"]["preflight"], app
+    """The flat chain: the early upgrade supervisor, when present, then the
+    core. Each row is (package ID, Burn type, pin, None)."""
     if 'upgrade' in chain:
         yield "BeginCoreUpgrade", "ExePackage", chain['upgrade'], None
     yield CORE_ID, "MsiPackage", chain["core"], None
-    for app in chain["apps"]:
-        if "host" in app:
-            yield "Host_" + app["id"].replace("-", "_"), "ExePackage", app["host"], app
-            if "preparation" in app["host"]:
-                yield "Preparation_" + app["id"].replace("-", "_"), "ExePackage", app["host"]["preparation"], app
-        if "embedded_integration" not in app:
-            yield package_id(app["id"]), "MsiPackage", app, app
-
-
-def embedded_integration(value: dict) -> dict:
-    """Check the closed declaration; producer intake separately authenticates it."""
-    if (not isinstance(value, dict) or set(value) != {
-            'schema', 'distribution', 'source_policy', 'oa_integration', 'backend_manifest'}
-            or value['schema'] != 1 or isinstance(value['schema'], bool)
-            or value['distribution'] != 'oa-custom-desktop'):
-        raise ValueError('embedded integration requires the source-owned custom Desktop profile')
-    for role in ('source_policy', 'oa_integration', 'backend_manifest'):
-        pin = value[role]
-        fields = {'bytes', 'sha256'} | ({'name'} if role != 'source_policy' else set())
-        if (not isinstance(pin, dict) or set(pin) != fields
-                or not isinstance(pin['bytes'], int) or isinstance(pin['bytes'], bool) or pin['bytes'] <= 0
-                or not isinstance(pin['sha256'], str) or not SHA256.fullmatch(pin['sha256'])):
-            raise ValueError('embedded integration has no exact ' + role + ' pin')
-        if 'name' in pin and (not isinstance(pin['name'], str) or not pin['name']
-                or Path(pin['name']).name != pin['name'] or '\\' in pin['name']):
-            raise ValueError('embedded integration pin must name one file')
-    if value['backend_manifest']['name'] != 'backend-manifest.json':
-        raise ValueError('embedded integration requires the original backend manifest')
-    return value
 
 
 def read_chain(path: Path) -> dict:
@@ -466,68 +385,23 @@ def read_chain(path: Path) -> dict:
 
 
 def validate_chain(chain: dict, base: Path) -> dict:
-    """Validate the existing chain shape, resolving files at its receiving root."""
+    """Validate the chain shape, resolving the core file at its receiving root."""
     chain = json.loads(json.dumps(chain))
     if not isinstance(chain, dict) or set(chain) != {"version", "core", "apps"}:
         raise ValueError("the chain file has exactly version, core and apps")
     if not isinstance(chain["version"], str) or not MSI_VERSION.match(chain["version"]):
         raise ValueError("the chain version is not X.Y.Z")
-    packages = [chain["core"]] + (chain["apps"] if isinstance(chain["apps"], list) else [None])
-    for index, package in enumerate(packages):
-        app = index > 0
-        modern = app and isinstance(package, dict) and 'embedded_integration' in package
-        fields = ({'id', 'title', 'host', 'embedded_integration'} if modern else
-                  {"file", "sha256", "bytes"} | ({"id", "title"} if app else set()))
-        if not isinstance(package, dict) or not fields <= set(package) <= fields | ({"download_url", "host"} if app else set()):
-            raise ValueError(f"package {index} has exactly {', '.join(sorted(fields))}" + (" and an optional download_url" if app else ""))
-        if modern:
-            if set(package) != fields or package['id'] != 'comfyui':
-                raise ValueError('only the exact custom ComfyUI Desktop row embeds integration')
-            embedded_integration(package['embedded_integration'])
-        elif not isinstance(package["sha256"], str) or not SHA256.match(package["sha256"]) or \
-                not isinstance(package["bytes"], int) or isinstance(package["bytes"], bool) or package["bytes"] <= 0:
-            raise ValueError(f"package {index} has no SHA-256 and size pin")
-        if not modern and (not isinstance(package["file"], str) or not package["file"]):
-            raise ValueError(f"package {index} names no file")
-        if not modern:
-            package["file"] = str((base / package["file"]).resolve())
-        if app:
-            if not isinstance(package["id"], str) or not APP_ID.match(package["id"]):
-                raise ValueError(f"package {index} has no application ID")
-            if not isinstance(package["title"], str) or not TITLE.match(package["title"]):
-                raise ValueError(f"application {package['id']} has a title Burn would not show as written")
-            url = package.get("download_url")
-            if url is not None and (not isinstance(url, str) or not re.fullmatch(r"https://[!-~]{1,2000}", url)):
-                raise ValueError(f"application {package['id']} has a download_url that is not https")
-            if "host" in package:
-                host = package["host"]
-                if modern and (not isinstance(host, dict) or 'preparation' not in host or 'preflight' in host):
-                    raise ValueError('custom Desktop requires exactly Host and Preparation roles')
-                required = {"file", "sha256", "bytes", "arp_id", "arp_version", "arp_win64"}
-                if not isinstance(host, dict) or not required <= set(host) <= required | {"download_url", "preflight", "preparation"} or not ({"preflight", "preparation"} & set(host)):
-                    raise ValueError("an official NSIS host has exactly its file pin and ARP identity")
-                if not isinstance(host["file"], str) or not host["file"] or not isinstance(host["sha256"], str) or not SHA256.fullmatch(host["sha256"]) \
-                        or not isinstance(host["bytes"], int) or isinstance(host["bytes"], bool) or host["bytes"] <= 0:
-                    raise ValueError("the official host has no exact file pin")
-                if not isinstance(host["arp_id"], str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", host["arp_id"]) \
-                        or not isinstance(host["arp_version"], str) or not MSI_VERSION.fullmatch(host["arp_version"]) or not isinstance(host["arp_win64"], bool):
-                    raise ValueError("the official host has no exact ARP identity/version")
-                url = host.get("download_url")
-                if url is not None and (not isinstance(url, str) or not re.fullmatch(r"https://[!-~]{1,2000}", url)):
-                    raise ValueError("the official host download_url is not https")
-                host["file"] = str((base / host["file"]).resolve())
-                for role in ('preflight', 'preparation'):
-                    if role not in host:
-                        continue
-                    helper = host[role]
-                    if not isinstance(helper, dict) or set(helper) != {'file', 'sha256', 'bytes'} or not isinstance(helper['file'], str) or not helper['file'] \
-                            or not isinstance(helper['sha256'], str) or not SHA256.fullmatch(helper['sha256']) \
-                            or not isinstance(helper['bytes'], int) or isinstance(helper['bytes'], bool) or helper['bytes'] <= 0:
-                        raise ValueError(f'the fixed native {role} has no exact file pin')
-                    helper['file'] = str((base / helper['file']).resolve())
-    variables = [variable(app["id"]) for app in chain["apps"]]
-    if len(set(variables)) != len(variables):
-        raise ValueError("two applications share one checkbox variable")
+    if chain["apps"] != []:
+        raise ValueError("the core Setup chain carries no application package")
+    package = chain["core"]
+    if not isinstance(package, dict) or set(package) != {"file", "sha256", "bytes"}:
+        raise ValueError("the core package has exactly bytes, file and sha256")
+    if (not isinstance(package["sha256"], str) or not SHA256.match(package["sha256"])
+            or not isinstance(package["bytes"], int) or isinstance(package["bytes"], bool) or package["bytes"] <= 0):
+        raise ValueError("the core package has no SHA-256 and size pin")
+    if not isinstance(package["file"], str) or not package["file"]:
+        raise ValueError("the core package names no file")
+    package["file"] = str((base / package["file"]).resolve())
     return chain
 
 
@@ -548,19 +422,14 @@ def chain_context(chain: dict) -> dict:
 
 
 def burn_chain(distribution: dict) -> dict:
-    """Setup installs the core; application packages belong to the Panel Catalog.
-
-    Preview and release use this same projection. The complete authenticated
-    distribution remains available to the existing Catalog/copy-chain owners.
-    """
+    """The Burn chain installs the core alone. Preview and release use this
+    same projection."""
     return dict(distribution, apps=[])
 
 
 def setup_actions_inputs(*, catalog_maintenance: bool = False) -> dict:
-    """Native Setup roles follow the same package projection as assembly."""
-    physical = burn_chain({'apps': []})
-    return bundle_actions_inputs([app['id'] for app in physical['apps']],
-                                 catalog_maintenance=catalog_maintenance)
+    """Native Setup roles for the core-only chain."""
+    return bundle_actions_inputs([], catalog_maintenance=catalog_maintenance)
 
 
 def setup_command(*, python, chain, bal_ext, util_ext, upgrade_binary, out, actions_dll,
@@ -602,24 +471,6 @@ def check_pins(chain: dict) -> None:
                              f"({size} bytes, sha256 {digest})")
 
 
-PICTURE_FEATURE = "LemonadeImage"
-# payload.tsv's picture engine features: Setup's picture plan adds one of them
-# to the core and runs its provider from the files that feature installs.
-ENGINE_FEATURES = ("lemonadeimage", "pytorchimage")
-
-
-def engine_feature_files() -> dict[str, list[str]]:
-    """Each picture engine feature's WiX id and the file names payload.tsv
-    places with it, the provider program first."""
-    from feature_invariants import FEATURE_NAMES
-    from validate import rows
-    files: dict[str, list[str]] = {}
-    for feature, path, *_ in rows("payload.tsv"):
-        if feature in ENGINE_FEATURES:
-            files.setdefault(FEATURE_NAMES[feature], []).append(Path(path).name)
-    return files
-
-
 def core_upgrade_binary(wix: str, core: Path) -> bytes:
     """Read the incoming supervisor from the core's own Binary table."""
     with tempfile.TemporaryDirectory(prefix='oa-bundle-upgrade-') as temporary:
@@ -650,109 +501,44 @@ def check_upgrade_binary(wix: str, core: Path, binary: Path) -> dict:
     return {'file': str(binary), 'sha256': digest, 'bytes': size}
 
 
-def check_core_picture_feature(wix: str, core: Path) -> None:
-    """The core carries its LemonadeImage feature with lemonaded.exe in it,
-    and every picture engine feature it declares carries its whole payload.
+def core_rollback_programs(wix, core, *, historical=False):
+    from build import read_core_package_programs
+    try:
+        return read_core_package_programs(wix, core, historical=historical)
+    except subprocess.CalledProcessError as error:
+        raise ValueError('cannot read the core MSI program property') from error
 
-    Setup's picture plan installs one of these features (monitor/internal/
-    setup feature_windows.go); a core built without the lemonadeimage source
-    gates it out silently, and the bundle then offers no pictures. A declared
-    PyTorchImage without its input ZIP would offer an engine Setup cannot
-    prepare. Read from the core MSI itself by `wix msi decompile`, never from
-    the chain's metadata."""
+
+def upgrade_rollback_arguments(programs):
+    if programs is None:
+        return 'service start --machine'
+    return f'service start --machine --programs "{programs}"'
+
+
+def check_core_carries_no_catalog_component(wix: str, core: Path) -> None:
+    """The core package carries no catalog app or engine: each installs from
+    its own installer (installer/catalog_components.py). Read from the core
+    MSI itself by `wix msi decompile`, never from the chain's metadata."""
+    from catalog_components import refuse_catalog_members
     with tempfile.TemporaryDirectory(prefix="oa-bundle-core-") as temporary:
         out = Path(temporary) / "core.wxs"
         result = subprocess.run([wix, "msi", "decompile", str(core), "-o", str(out)], capture_output=True, text=True)
         if result.returncode:
             raise ValueError(f"the core package could not be read: {(result.stderr or result.stdout).strip()}")
         root = ET.parse(out).getroot()
-    components = {}
-    for component in root.iter(f"{{{WXS}}}Component"):
-        for item in component.iter(f"{{{WXS}}}File"):
-            # The File table name exactly as this repository's core authors it.
-            name = item.get("Name") or Path(item.get("Source", "")).name
-            components.setdefault(component.get("Id"), set()).add(name)
-    declared = {}
-    for feature in root.iter(f"{{{WXS}}}Feature"):
-        declared.setdefault(feature.get("Id"), []).append(feature)
-    if len(declared.get(PICTURE_FEATURE, [])) != 1:
-        raise ValueError(f"the core has no {PICTURE_FEATURE} feature; build it with the lemonadeimage source")
-    for feature_id, names in engine_feature_files().items():
-        found = declared.get(feature_id, [])
-        if not found:
-            continue
-        if len(found) != 1:
-            raise ValueError(f"the core declares {feature_id} more than once")
-        referenced = {ref.get("Id") for ref in found[0].iter(f"{{{WXS}}}ComponentRef")}
-        referenced |= {c.get("Id") for c in found[0].iter(f"{{{WXS}}}Component")}
-        carried = set().union(*(components.get(identifier, set()) for identifier in referenced))
-        for name in names:
-            if name not in carried:
-                raise ValueError(f"the core's {feature_id} feature carries no {name}")
-
-
-def apps_fragment(apps: list[dict]) -> str:
-    """apps.wxs: the ShowcaseApplications package group, one optional
-    host EXE then integration MSI and one checkbox per application, in order."""
-    def source_file(value):
-        # WiX reads these paths from XML rather than from the guarded argv.
-        # Keep the admitted ordinary spelling and reject unsupported namespaces.
-        if any(marker in value for marker in EXTENDED_MARKERS) or plain_path(value) != Path(value):
-            raise ValueError('WiX SourceFile requires an ordinary path spelling')
-        return value
-
-    ET.register_namespace("", WXS)
-    ET.register_namespace("bal", BAL)
-    wix = ET.Element(f"{{{WXS}}}Wix")
-    fragment = ET.SubElement(wix, f"{{{WXS}}}Fragment")
-    for app in apps:
-        if app["id"] == CATALOG_ONLY_APP:
-            continue
-        ET.SubElement(fragment, f"{{{WXS}}}Variable", {
-            "Name": variable(app["id"]), "Type": "numeric", "Value": "0", f"{{{BAL}}}Overridable": "yes"})
-    group = ET.SubElement(fragment, f"{{{WXS}}}PackageGroup", {"Id": PACKAGE_GROUP})
-    checks = ET.SubElement(fragment, f"{{{WXS}}}PackageGroup", {"Id": "SelectedApplicationPreflights"})
-    for app in apps:
-        condition = app_install_condition(app["id"])
-        ET.SubElement(group, f"{{{WXS}}}RollbackBoundary", {"Id": "AppBoundary_" + app["id"].replace("-", "_"), "Vital": "yes"})
-        if "host" in app:
-            host = app["host"]
-            if 'preflight' in host:
-                preflight = ET.SubElement(checks,f"{{{WXS}}}ExePackage",{
-                    'Id':'Preflight_'+app['id'].replace('-','_'),'SourceFile':source_file(host['preflight']['file']),
-                    'Vital':'yes','Compressed':'yes','InstallCondition':condition,
-                    'PerMachine':'no','Permanent':'yes','DetectCondition':'0'})
-                # Without UI the preflight refuses with its exit code alone; a
-                # box nobody can answer held a quiet install for 21 minutes.
-                ET.SubElement(preflight, f"{{{WXS}}}CommandLine", {'Condition': PREFLIGHT_QUIET[0], 'InstallArgument': PREFLIGHT_QUIET[1]})
-                ET.SubElement(preflight, f"{{{WXS}}}CommandLine", {'Condition': PREFLIGHT_PASSIVE[0], 'InstallArgument': PREFLIGHT_PASSIVE[1]})
-            attributes = {"Id": "Host_" + app["id"].replace("-", "_"), "SourceFile": source_file(host["file"]), "Vital": "yes",
-                          "Compressed": "no", "InstallCondition": condition, "PerMachine": "no",
-                          "Permanent": "yes", "InstallArguments": "/S /currentuser"}
-            if host.get("download_url"):
-                attributes["DownloadUrl"] = host["download_url"]
-            executable = ET.SubElement(group, f"{{{WXS}}}ExePackage", attributes)
-            ET.SubElement(executable, f"{{{WXS}}}ArpEntry", {"Id": host["arp_id"], "Version": host["arp_version"], "Win64": "yes" if host["arp_win64"] else "no"})
-            if 'preparation' in host:
-                preparation = ET.SubElement(group, f"{{{WXS}}}ExePackage", {
-                    'Id': 'Preparation_' + app['id'].replace('-', '_'), 'SourceFile': source_file(host['preparation']['file']),
-                    'Vital': 'yes', 'Compressed': 'yes', 'InstallCondition': condition,
-                    'PerMachine': 'no', 'Permanent': 'yes', 'DetectCondition': '0'})
-                ET.SubElement(preparation, f"{{{WXS}}}CommandLine", {'Condition': 'WixBundleUILevel = 4', 'InstallArgument': '--guided'})
-                ET.SubElement(preparation, f"{{{WXS}}}CommandLine", {'Condition': 'WixBundleUILevel <> 4', 'InstallArgument': '--verify-only'})
-                ET.SubElement(preparation, f"{{{WXS}}}ExitCode", {'Value': '0', 'Behavior': 'success'})
-                ET.SubElement(preparation, f"{{{WXS}}}ExitCode", {'Behavior': 'error'})
-        if 'embedded_integration' in app:
-            continue
-        attributes = {"Id": package_id(app["id"]), "SourceFile": source_file(app["file"]), "Vital": "yes",
-                      "Compressed": "no", "InstallCondition": condition}
-        if app["id"] == CATALOG_ONLY_APP:
-            attributes["Permanent"] = "yes"
-        if app.get("download_url"):
-            attributes["DownloadUrl"] = app["download_url"]
-        ET.SubElement(group, f"{{{WXS}}}MsiPackage", attributes)
-    ET.indent(wix)
-    return ET.tostring(wix, encoding="unicode") + "\n"
+    # The File table name exactly as this repository's core authors it, under
+    # the Directory names that hold it.
+    names = []
+    def walk(element, folder):
+        for child in element:
+            if child.tag == f"{{{WXS}}}Directory":
+                walk(child, folder + [child.get("Name") or ""])
+            elif child.tag == f"{{{WXS}}}File":
+                names.append("/".join(folder + [child.get("Name") or Path(child.get("Source", "")).name]))
+            else:
+                walk(child, folder)
+    walk(root, [])
+    refuse_catalog_members(core.name, names)
 
 
 def standard_theme(dll_path: Path, member: str = STANDARD_THEME) -> str:
@@ -777,7 +563,7 @@ def localization(standard: str) -> str:
     return '<?xml version="1.0" encoding="utf-8"?>\n' + notices + ET.tostring(root, encoding="unicode") + "\n"
 
 
-def theme(standard: str, apps: list[dict], *, catalog_maintenance: bool = False) -> str:
+def theme(standard: str, *, catalog_maintenance: bool = False) -> str:
     """Brand the standard Setup pages; applications are added in the Panel."""
     ET.register_namespace("", THM)
     root = ET.fromstring(standard, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
@@ -810,6 +596,14 @@ def theme(standard: str, apps: list[dict], *, catalog_maintenance: bool = False)
     eula[0].set('Y', '151')
     eula[0].set('Height', '34')
     install[0][0:0] = [heading, body]
+    if catalog_maintenance:
+        notice = ET.Element(f"{{{THM}}}Label", {"Name": "PictureUpgradeNotice", "X": "11", "Y": "190",
+                                                "Width": "-11", "Height": "46", "FontId": "3",
+                                                "DisablePrefix": "yes",
+                                                "VisibleCondition": f"{PICTURE_UPGRADE_VARIABLE} = 1"})
+        notice.text = PICTURE_UPGRADE_NOTICE
+        notice.tail = eula[0].tail
+        install[0].insert(list(install[0]).index(eula[0]) + 1, notice)
     # The progress label is empty (STRINGS); the package text takes its place at the margin.
     pages = [p for p in root.iter(f"{{{THM}}}Page") if p.get('Name') == 'Progress']
     progress = [c for p in pages for c in p if c.get('Name') == 'OverallProgressPackageText']
@@ -833,14 +627,39 @@ def theme(standard: str, apps: list[dict], *, catalog_maintenance: bool = False)
     caption.text = REMOVE_CAPTION
     caption.tail = repairs[0].tail
     maintenance[0].insert(at, caption)
+    if catalog_maintenance:
+        # Burn may recognize the machine MSI without retaining bundle
+        # registration. Show the machine MSI's maintenance actions on the page
+        # WixStdBA selected in that case. Only the extension can hide the
+        # stock license/Install controls. Other controls use theme conditions.
+        install_page = install[0]
+        options_button = install_page.find(f"{{{THM}}}Button[@Name='OptionsButton']")
+        if options_button is None:
+            raise ValueError('the standard Install page lacks its Options control')
+        fresh = f"{CORE_INSTALLED_VARIABLE} = 0"
+        installed = f"{CORE_INSTALLED_VARIABLE} = 1"
+        for control in (heading, body, notice, options_button):
+            condition = control.get('VisibleCondition')
+            control.set('VisibleCondition', f"({condition}) AND {fresh}" if condition else fresh)
+        maintenance_heading = ET.SubElement(install_page, f"{{{THM}}}Label", heading.attrib)
+        maintenance_heading.text = "#(loc.ModifyHeader)"
+        maintenance_heading.set('VisibleCondition', installed)
+        settings_caption = ET.SubElement(install_page, f"{{{THM}}}Label", caption.attrib)
+        settings_caption.text = REMOVE_CAPTION
+        settings_caption.set('VisibleCondition', installed)
+        repair = ET.SubElement(install_page, f"{{{THM}}}Button", {
+            "Name": REPAIR_INSTALLED_BUTTON, **{key: repairs[0].get(key) for key in ('X', 'Y', 'Width', 'Height')},
+            "TabStop": "yes", "FontId": "0", "VisibleCondition": installed,
+        })
+        repair.text = "#(loc.ModifyRepairButton)"
     # The success page (owner, 2026-10-31): Finish, plus a ticked "Open
     # OpenAbstractions" box after an install, change or repair. Finish closes
     # Setup; with the box ticked the bundle actions extension, which owns both
     # controls, first starts the Panel's Finish mode in the person's own
     # session: the setup question when there is setup to do, otherwise the
-    # Panel. The verified Catalog may require the custom Finish when there
-    # are no chained app packages. Other core-only bundles keep the standard
-    # Finish control and load the extension for its chain-token minter.
+    # Panel. Catalog maintenance requires the custom Finish. Other bundles
+    # keep the standard Finish control and load the extension for its
+    # chain-token minter.
     success = [p for p in root.iter(f"{{{THM}}}Page") if p.get("Name") == "Success"]
     if len(success) != 1:
         raise ValueError("the standard theme has no single Success page")
@@ -856,7 +675,7 @@ def theme(standard: str, apps: list[dict], *, catalog_maintenance: bool = False)
     caption.text = SUCCESS_CAPTION
     caption.tail = tail
     page.insert(list(page).index(close[0]), caption)
-    if not apps and not catalog_maintenance:
+    if not catalog_maintenance:
         text = close[0].find(f"{{{THM}}}Text")
         (text if text is not None else close[0]).text = FINISH
     else:
@@ -916,7 +735,7 @@ def manifest_chain(manifest: str) -> list[dict]:
     return chain
 
 
-def elevation_problems(manifest: str) -> list[str]:
+def elevation_problems(manifest: str, *, rollback_programs=None) -> list[str]:
     """Authoring that would let Burn do per-machine work without elevating, or
     let a bundle upgrade remove a per-machine package (upgrade_problems).
 
@@ -938,10 +757,10 @@ def elevation_problems(manifest: str) -> list[str]:
         if package.get("PerMachine") == "yes" and package.get("Cache") != "remove":
             problems.append(f"per-machine package {package.get('Id')} has Cache={package.get('Cache')}: a per-user run could "
                             "cache it into the per-machine package cache without elevating; it must be Cache=remove")
-    return problems + upgrade_problems(root)
+    return problems + upgrade_problems(root, rollback_programs=rollback_programs)
 
 
-def upgrade_problems(root: ET.Element) -> list[str]:
+def upgrade_problems(root: ET.Element, *, rollback_programs=None) -> list[str]:
     """Authoring that would let a bundle upgrade remove a per-machine package.
 
     A per-user bundle registers no dependency on a per-machine package (Burn
@@ -963,7 +782,7 @@ def upgrade_problems(root: ET.Element) -> list[str]:
                 and package.get('DetectionType') == 'condition' and package.get('DetectCondition') == 'false'
                 and package.get('InstallCondition') == 'OACorePrior = 5 AND WixBundleAction = 6'
                 and package.get('InstallArguments') == 'service begin-upgrade --machine --installed --chain [OAUpgradeChain]'
-                and package.get('UninstallArguments') == 'service start --machine'
+                and package.get('UninstallArguments') == upgrade_rollback_arguments(rollback_programs)
                 and package.get('Vital') == 'no' and package.get('Cache') == 'remove'):
             continue
         if package.get("Permanent") != "yes":
@@ -981,8 +800,8 @@ def apps_entry_problems(manifest: str) -> list[str]:
 
     The person sees one entry, the core "OpenAbstractions" (owner,
     2026-10-31). Burn hides a bundle's own entry, writing SystemComponent,
-    only when its Arp registration disables both modify and remove; the
-    bundle stays registered for related-bundle upgrades and its cache."""
+    only when its Arp registration disables both modify and remove. This
+    applies when Burn retains a registration."""
     registration = ET.fromstring(manifest).find(f"{{{BURN}}}Registration")
     arp = registration.find(f"{{{BURN}}}Arp") if registration is not None else None
     if arp is None or arp.get("DisableModify") != "yes" or arp.get("DisableRemove") != "yes":
@@ -992,11 +811,14 @@ def apps_entry_problems(manifest: str) -> list[str]:
 
 
 def check_manifest(manifest: str, chain: dict) -> list[dict]:
-    """The bundle carries the pinned packages in the chain's order."""
+    """Check the package chain and require the reviewed Burn engine version."""
+    expected_engine = PACKAGES["wix"]["burn_engine_version"]
+    engine = ET.fromstring(manifest).get("EngineVersion")
+    if engine != expected_engine:
+        observed = repr(engine[:64]) if engine is not None else "missing"
+        raise ValueError(f"Burn engine version {observed}, expected {expected_engine}")
     built = manifest_chain(manifest)
     expected = list(chain_packages(chain))
-    boundaries = {item.get("Id"): item for item in ET.fromstring(manifest).findall(f"{{{BURN}}}RollbackBoundary")}
-    active_boundary = None
     if [p["id"] for p in built] != [i for i, _, _, _ in expected]:
         raise ValueError(f"the bundle's chain is {[p['id'] for p in built]}, not {[i for i, _, _, _ in expected]}")
     core = next(package for package in built if package['id'] == CORE_ID)
@@ -1004,49 +826,26 @@ def check_manifest(manifest: str, chain: dict) -> list[dict]:
         raise ValueError("the core must be per-machine with unconditional ALLUSERS=1")
     if 'upgrade' in chain and core['upgrade_chain'] != [('[OAUpgradeChain]', None)]:
         raise ValueError('the core MSI must receive the per-run upgrade chain token')
-    for problem in elevation_problems(manifest) + apps_entry_problems(manifest):
+    programs = chain.get('upgrade', {}).get('programs')
+    for problem in elevation_problems(manifest, rollback_programs=programs) + apps_entry_problems(manifest):
         raise ValueError(problem)
     features = core['features']
-    # Every admitted bundle carries the same native core-feature planner,
-    # including a Catalog-only chain with no physical application packages.
+    # Every admitted bundle carries the same native core-feature planner.
     allowed = {row['id'] for row in bundle_actions_inputs([])['inputs']['core_features']['features']}
-    if not features or len(features) != len(set(features)) or not {'McpGateway', 'LemonadeImage', 'PyTorchImage'} <= set(features) or not set(features) <= allowed:
+    if not features or len(features) != len(set(features)) or 'McpGateway' not in features or not set(features) <= allowed:
         raise ValueError('every bundle requires canonical core feature planning including McpGateway')
-    for found, (identifier, kind, package, app) in zip(built, expected):
-        active_boundary = found["boundary_forward"] or active_boundary
+    for found, (identifier, kind, package, _) in zip(built, expected):
         if identifier == 'BeginCoreUpgrade':
             if (found['type'] != 'ExePackage' or found['vital'] != 'no' or found['per_machine'] != 'yes'
                     or found['cache'] != 'remove' or found['condition'] != 'OACorePrior = 5 AND WixBundleAction = 6'
                     or found['arguments'] != 'service begin-upgrade --machine --installed --chain [OAUpgradeChain]'
-                    or found['uninstall_arguments'] != 'service start --machine' or found['detection'] != 'condition'
+                    or found['uninstall_arguments'] != upgrade_rollback_arguments(programs) or found['detection'] != 'condition'
                     or found['detect_condition'] != 'false' or found['permanent'] != 'no' or found['packaging'] != 'embedded'
                     or found['bytes'] != package['bytes'] or found['sha512'] != package['sha512']):
                 raise ValueError('early upgrade package changed its scope, planning, command or pinned bytes')
             continue
         if found["type"] != kind or found["vital"] != "yes":
             raise ValueError("a selected package must keep its type and report failure")
-        if app is not None and (found["per_machine"] != "no" or found["allusers"] or found["condition"] != app_install_condition(app["id"])):
-            raise ValueError("application packages must keep their per-user install condition")
-        if app is not None and app["id"] == CATALOG_ONLY_APP and found["permanent"] != "yes":
-            raise ValueError("Catalog-owned OpenCode packages must be permanent")
-        if kind == "ExePackage" and found["permanent"] != "yes":
-            raise ValueError("the official Desktop keeps its own removal ownership")
-        if app is not None and not identifier.startswith('Preflight_'):
-            boundary = "AppBoundary_" + app["id"].replace("-", "_")
-            if active_boundary != boundary or boundary not in boundaries or boundaries[boundary].get("Vital") != "yes" or boundaries[boundary].get("Transaction") != "no":
-                raise ValueError("a selected application's vital boundary must preserve the completed core")
-        preparation = identifier.startswith('Preparation_')
-        if preparation and (found['arguments'] or found['repair_arguments'] or found['uninstall_arguments'] or found['packaging'] != 'embedded'
-                or found['command_lines'] != [('WixBundleUILevel = 4', '--guided', '', ''), ('WixBundleUILevel <> 4', '--verify-only', '', '')]
-                or found['exit_codes'] != [('0', '1'), ('*', '2')]):
-            raise ValueError('the fixed preparation must keep its disjoint UI modes, embedded payload and zero-only success')
-        if kind == "ExePackage" and 'arp_id' not in package and not preparation and (found['arguments']!='' or found['detection']!='condition'
-                or found['detect_condition']!='0' or found['command_lines'] != [(PREFLIGHT_QUIET[0], PREFLIGHT_QUIET[1], '', ''), (PREFLIGHT_PASSIVE[0], PREFLIGHT_PASSIVE[1], '', '')]):
-            raise ValueError('the fixed read-only preflight must run before its host without arguments, --quiet only without UI')
-        if kind == "ExePackage" and 'arp_id' in package and (found["arguments"] != "/S /currentuser" or found["detection"] != "arp"
-                or found["arp_id"] != package["arp_id"] or found["arp_version"] != package["arp_version"]
-                or found["arp_win64"] != ("yes" if package["arp_win64"] else "no")):
-            raise ValueError("the official host changed its command or ARP binding")
         if found["bytes"] != package["bytes"] or found["sha512"] != package["sha512"]:
             raise ValueError(f"the bundle's {found['id']} is not the pinned package")
     return built
@@ -1111,61 +910,6 @@ def installed_scope_conflicts(related: list[dict]) -> list[str]:
             for row in related if row.get("assignment") != "1"]
 
 
-def external_output_inputs(chain: dict, out: Path) -> list:
-    """Reserve fresh WiX output names without exposing admitted input aliases."""
-    selected = []
-    for _, _, package, app in chain_packages(chain):
-        if app is None:
-            continue
-        source = Path(package['file'])
-        destination = out / source.name
-        ordinary_path(destination, kind='file', allow_missing=True)
-        ordinary_path(source, kind="file")
-        if source.stat().st_nlink != 1 or os.path.lexists(destination):
-            raise ValueError('external package requires a single-link input and fresh output')
-        selected.append((source, destination, sha256_and_size(source), source.stat()))
-    return selected
-
-
-def independent_external_outputs(selected: list) -> None:
-    """Detach only WiX-created aliases of exact authenticated package inputs."""
-    for source, destination, expected, admitted in selected:
-        ordinary_path(source, kind="file")
-        ordinary_path(destination, kind="file")
-        before, output = source.stat(), destination.stat()
-        if (before.st_dev, before.st_ino, before.st_mtime_ns) != (admitted.st_dev, admitted.st_ino, admitted.st_mtime_ns):
-            raise ValueError('WiX external input changed identity')
-        if sha256_and_size(source) != expected or sha256_and_size(destination) != expected:
-            raise ValueError('WiX external package differs from its admitted bytes')
-        if output.st_nlink == 1:
-            if before.st_nlink != 1:
-                raise ValueError('WiX external input acquired an unrelated link')
-            continue
-        identity = lambda value: (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns)
-        if identity(before) != identity(output) or before.st_nlink != 2 or output.st_nlink != 2:
-            raise ValueError('WiX external output is not its exact new input alias')
-        descriptor, temporary = tempfile.mkstemp(prefix='.external-', dir=destination.parent)
-        try:
-            with os.fdopen(descriptor, 'wb') as copy, source.open('rb') as original:
-                if identity(os.fstat(original.fileno())) != identity(before):
-                    raise ValueError('WiX external input changed before copying')
-                shutil.copyfileobj(original, copy, length=1 << 20)
-                copy.flush()
-                os.fsync(copy.fileno())
-            if (sha256_and_size(Path(temporary)) != expected or
-                    identity(source.stat()) != identity(before) or
-                    identity(destination.stat()) != identity(output)):
-                raise ValueError('WiX external package changed while copying')
-            ordinary_path(destination, kind="file")
-            os.replace(temporary, destination)
-            if (source.stat().st_nlink != 1 or destination.stat().st_nlink != 1 or
-                    sha256_and_size(source) != expected or sha256_and_size(destination) != expected):
-                raise ValueError('WiX external package did not retain independent exact bytes')
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="build_bundle.py", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1207,7 +951,7 @@ def main(argv: list[str] | None = None) -> int:
         check_pins(distribution)
         chain = burn_chain(distribution)
         context = chain_context(chain)
-        check_core_picture_feature(args.wix, Path(chain["core"]["file"]))
+        check_core_carries_no_catalog_component(args.wix, Path(chain["core"]["file"]))
         action_args = (args.actions_dll, args.actions_receipt, args.actions_receipt_sha256)
         if not all(action_args):
             raise ValueError('every bundle requires the admitted signed bundle actions DLL and receipt')
@@ -1218,12 +962,12 @@ def main(argv: list[str] | None = None) -> int:
         if sha256_and_size(args.util_ext) != (util['dll_sha256'], util['dll_bytes']):
             raise ValueError('Util extension differs from pinned WiX 5.0.2')
         chain['upgrade'] = check_upgrade_binary(args.wix, Path(chain['core']['file']), args.upgrade_binary.resolve())
+        chain['upgrade']['programs'] = core_rollback_programs(args.wix, Path(chain['core']['file']))
         names = [Path(package['file']).name for _,_,package,_ in chain_packages(chain)]
         if len(names) != len(set(names)):
             raise ValueError('upgrade supervisor collides with a flat bundle package name')
         for _, _, package, _ in chain_packages(chain):
             package["sha512"] = sha512(Path(package["file"]))
-        external = external_output_inputs(chain, out)
         out.mkdir(parents=True, exist_ok=True)
         upgrade = Path(chain['upgrade']['file'])
         carried_upgrade = out/upgrade.name
@@ -1232,9 +976,8 @@ def main(argv: list[str] | None = None) -> int:
         if sha256_and_size(carried_upgrade) != (chain['upgrade']['sha256'], chain['upgrade']['bytes']):
             raise ValueError('upgrade supervisor changed while copying into flat bundle')
         chain['upgrade']['file'] = str(carried_upgrade)
-        (out / "apps.wxs").write_text(apps_fragment(chain["apps"]), encoding="utf-8", newline="\n")
         icon, logo = brand_sources()
-        (out / "bundle.thm").write_text(theme(standard_theme(args.bal_ext), chain["apps"],
+        (out / "bundle.thm").write_text(theme(standard_theme(args.bal_ext),
                                              catalog_maintenance=args.catalog_maintenance),
                                         encoding="utf-8", newline="\n")
         (out / "bundle.wxl").write_text(localization(standard_theme(args.bal_ext, STANDARD_LOCALIZATION)),
@@ -1243,20 +986,27 @@ def main(argv: list[str] | None = None) -> int:
         print("FAIL ", error)
         return 1
     bundle = out / f"OpenAbstractions-Setup-{chain['version']}.exe"
+    sys.path.insert(0, str(HERE.parent))
+    from wix_paths import refuse_long_staged_paths  # noqa: PLC0415
+    try:
+        refuse_long_staged_paths(out, bundle)
+    except ValueError as error:
+        print("FAIL ", error)
+        return 1
     command = [args.wix, "build", "-arch", "x64", "-ext", str(args.bal_ext.resolve()), "-ext", str(args.util_ext.resolve()),
                "-d", f"Version={chain['version']}", "-d", f"CoreMsi={chain['core']['file']}",
                "-d", f"UpgradeBinary={chain['upgrade']['file']}",
+               "-d", f"UpgradeRollbackArguments={upgrade_rollback_arguments(chain['upgrade']['programs'])}",
                "-d", f"ThemeFile={out / 'bundle.thm'}", "-d", f"LocalizationFile={out / 'bundle.wxl'}",
                "-d", f"BundleIcon={icon}", "-d", f"BundleLogo={logo}",
                "-d", "SuppressOptionsUI=yes",
                "-d", "CoreFeatureSelection=yes",
                *(["-d", f"BundleActions={args.actions_dll.resolve()}"] if actions else []),
-               "-o", str(bundle), str(HERE / "bundle.wxs"), str(out / "apps.wxs")]
+               "-o", str(bundle), str(HERE / "bundle.wxs")]
     print(" ".join(command))
     if subprocess.run(command, cwd=out).returncode:
         return 1
     try:
-        independent_external_outputs(external)
         manifest, brand = bundle_readback(args.wix, bundle)
         built = check_manifest(manifest, chain)
         for problem in brand:

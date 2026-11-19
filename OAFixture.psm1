@@ -9,7 +9,7 @@
 #
 # installer/test_user_runtime.ps1 and installer/test_service_session.ps1 import
 # it from beside themselves; redist publishes it at its root beside both.
-# adopters/shared-runtime/two-adopter-download-removal/run.ps1 imports it too.
+# Adopter fixtures may import it too.
 Set-StrictMode -Version 2.0
 
 function Assert-DisposableRunner {

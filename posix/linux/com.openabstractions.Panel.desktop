@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=OpenAbstractions Panel
+Comment=Apps, models and permissions
+Icon=com.openabstractions.Panel
+Exec=/bin/sh -c "exec \\"\\$HOME/.local/bin/Abstraction Panel\\""
+Terminal=false
+Categories=Settings;

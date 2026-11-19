@@ -6,11 +6,31 @@
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ "${1-}" = --archive ]; then
+    shift
+    [ -f "$here/verified_install.py" ] || {
+        echo "install.sh: --archive requires the independently obtained release bootstrap" >&2
+        exit 1
+    }
+    exec python3 -I "$here/verified_install.py" "$@"
+fi
 payload=$here/payload
-share=$HOME/.local/share/abstraction
+legacy_share=$HOME/.local/share/abstraction
+legacy_manifest=$legacy_share/MANIFEST
+share_path=.local/share/abstraction
+layout=legacy
+if [ -d "$payload/.local/share/openabstractions" ]; then
+    share_path=.local/share/openabstractions
+    layout=current
+    [ -f "$payload/$share_path/FEATURES" ] && [ ! -e "$payload/.local/share/abstraction" ] || {
+        echo "install.sh: invalid Linux package layout" >&2
+        exit 1
+    }
+fi
+share=$HOME/$share_path
 bin=$HOME/.local/bin
 manifest=$share/MANIFEST
-features=$payload/.local/share/abstraction/FEATURES
+features=$payload/$share_path/FEATURES
 
 # The optional providers of VISION 2026-09-22. FEATURES in the payload says
 # which feature puts each file there and what each one's default is: a provider
@@ -61,53 +81,26 @@ if [ "$(id -u)" = 0 ]; then
 	echo "install.sh: this package is per-user. Run it as the person who will use it, not as root." >&2
 	exit 1
 fi
+# Linux below 6.5 cannot tell the runtime which program is calling, so the
+# runtime would refuse every protected call. The install stops here instead.
+kernel=$(uname -r)
+major=${kernel%%.*}
+minor=${kernel#*.}
+minor=${minor%%[!0-9]*}
+case "$major.$minor" in
+[0-9]*.[0-9]*) ;;
+*) major=0 minor=0;;
+esac
+if [ "$major" -lt 6 ] || { [ "$major" -eq 6 ] && [ "$minor" -lt 5 ]; }; then
+	echo "install.sh: this computer runs Linux kernel $kernel, and OpenAbstractions needs Linux kernel 6.5 or newer." >&2
+	exit 1
+fi
 if [ ! -d "$payload" ]; then
 	echo "install.sh: no payload beside this script. Unpack the tarball and run it from inside." >&2
 	exit 1
 fi
 
 
-# MANIFEST is an ownership ledger, not permission to delete arbitrary user paths.
-valid_path() (
-    f=$1
-    case "$f" in
-        "$HOME/.local/bin/openabstractions"|"$HOME/.config/systemd/user/abstraction-runtime.service"|"$HOME/.local/share/abstraction/"*) ;;
-        # The installation's declaration files and the optional providers'
-        # programs, beside the runtime where it reads them.
-        "$HOME/.local/bin/declarations/"*|"$HOME/.local/bin/inventoryd"|"$HOME/.local/bin/modelhostd"|"$HOME/.local/bin/modelpack"|"$HOME/.local/bin/openabstractions-mcp") ;;
-        # Retired by 0.2.0 (docs/REMOVED.md). A predecessor's ledger still names
-        # them, and they are removed only when their recorded bytes match.
-        "$HOME/.local/bin/jobd"|"$HOME/.local/bin/jobctl"|"$HOME/.local/bin/dl"|"$HOME/.config/systemd/user/abstraction-jobd.service"|"$HOME/.config/systemd/user/abstraction-jobd.timer") ;;
-        *) echo "unsafe installation path; payload retained" >&2; exit 1;;
-    esac
-    case "$f" in */../*|*/./*|*//*|*/..|*/.|*/MANIFEST|*/MANIFEST.*) echo "noncanonical installation path" >&2; exit 1;; esac
-    [ ! -L "$f" ] && { [ ! -e "$f" ] || [ -f "$f" ]; } || { echo "nonregular installation path" >&2; exit 1; }
-    d=${f%/*}
-    while [ "$d" != "$HOME" ]; do
-        [ ! -L "$d" ] && { [ ! -e "$d" ] || [ -d "$d" ]; } || { echo "unsafe installation ancestor" >&2; exit 1; }
-        d=${d%/*}
-        [ -n "$d" ] && [ "$d" != / ] || exit 1
-    done
-)
-valid_hash() {
-    [ "$1" = - ] && return 0
-    [ ${#1} = 64 ] || return 1
-    case "$1" in *[!0123456789abcdef]*) return 1;; esac
-}
-validate_manifest() {
-    [ ! -L "$manifest" ] || { echo "symlink MANIFEST refused" >&2; return 1; }
-    [ ! -e "$manifest" ] && return 0
-    [ -f "$manifest" ] || return 1
-    while IFS= read -r entry || [ -n "$entry" ]; do
-        case "$entry" in
-            /*) valid_path "$entry" || return 1;;
-            'sha256 '*|'retired '*) item=${entry#* }; hash=${item%% *}; path=${item#* }
-                valid_hash "$hash" && [ "$path" != "$item" ] && valid_path "$path" || return 1;;
-            'timer yes'|'timer no'|'') ;;
-            *) echo "malformed installation MANIFEST; payload retained" >&2; return 1;;
-        esac
-    done < "$manifest"
-}
 # Exact predecessor package bytes only, including its LF and CRLF forms.
 # Changed endpoint records belong to the person and remain untouched.
 retired_default_host() {
@@ -120,37 +113,35 @@ retired_default_host() {
     return 1
 }
 
-file_hash() (
-    output=$(sha256sum < "$1") || { echo "checksum failed; payload retained" >&2; exit 1; }
-    digest=${output%% *}
-    [ "$digest" != - ] && valid_hash "$digest" || { echo "invalid checksum output" >&2; exit 1; }
-    printf '%s\n' "$digest"
-)
 [ -n "$HOME" ] && [ "$HOME" != / ] && [ "$(CDPATH= cd -- "$HOME" && pwd -P)" = "$HOME" ] || { echo "canonical user home required" >&2; exit 1; }
+. "$payload/$share_path/lifecycle.sh"
+desktop_path=
+if [ "$layout" = current ]; then
+    claim_package_home
+    proposed=${XDG_DATA_HOME:-$HOME/.local/share}/applications/$desktop_name
+    valid_path "$proposed" "$proposed" || {
+        echo "install.sh: XDG_DATA_HOME needs a canonical directory inside the user home" >&2
+        exit 1
+    }
+fi
 valid_path "$share/uninstall.sh"
-validate_manifest
-
-# Check existing registrations before replacing any executable or manifest.
-. "$payload/.local/share/abstraction/lifecycle.sh"
+validate_manifest "$manifest"
+if [ "$layout" = current ]; then
+    valid_path "$legacy_share/uninstall.sh"
+    validate_manifest "$legacy_manifest"
+    desktop_path=$(manifest_desktop "$manifest")
+    desktop_path=${desktop_path:-$proposed}
+fi
 command -v timeout >/dev/null 2>&1 || { echo "install.sh: timeout is required" >&2; exit 1; }
-managed=no
-if command -v systemctl >/dev/null 2>&1 && manager show-environment >/dev/null 2>&1; then
-    managed=yes
-    stop_installed
-elif [ -f "$share/MANIFEST" ] && grep -q '^timer yes$' "$share/MANIFEST"; then
-    echo "install.sh: registered user manager unavailable; payload retained" >&2
-    exit 1
-fi
-# Check with the candidate writer after the predecessor has stopped and before
-# replacing payload or its removal manifest. Startup checks again under ownership.
-candidate=$payload/.local/bin/openabstractions
-if ! timeout --kill-after=2s 20s "$candidate" storage check; then
-    echo "install.sh: candidate cannot safely open retained runtime state; installed payload retained, services remain stopped" >&2
-    exit 1
-fi
 # Prepare every candidate byte and backup before replacing installed files.
 # The ledger commits last; traps undo replacement failures before activation.
 command -v sha256sum >/dev/null 2>&1 || { echo "sha256sum is required" >&2; exit 1; }
+legacy_digest=-
+if [ "$layout" = current ] && [ -f "$legacy_manifest" ]; then
+    legacy_digest=$(file_hash "$legacy_manifest")
+fi
+new_share=no
+[ -d "$share" ] || new_share=yes
 mkdir -p "$share"
 stage=$(mktemp -d "$share/.install.XXXXXX")
 committed=no
@@ -182,6 +173,9 @@ cleanup_install() {
         fi
     fi
     rm -rf -- "$stage"
+    if [ "$committed" = no ] && [ "$new_share" = yes ]; then
+        rmdir -- "$share" 2>/dev/null || true
+    fi
     exit "$status"
 }
 trap cleanup_install EXIT
@@ -203,61 +197,120 @@ while IFS= read -r rel; do
 			if [ "$kind" = file ] && [ "$path" = "$rel" ]; then owner=$feature; break; fi
 		done < "$features"
 	fi
-	case "$selected" in *" $owner "*) printf '%s\n' "$rel" >> "$stage/files";; esac
+	case "$selected" in *" $owner "*)
+	    if [ "$layout" = current ]; then
+	        rel=$(installed_rel "$rel")
+	    fi
+	    printf '%s\n' "$rel" >> "$stage/files";;
+	esac
 done < "$stage/all-files"
 : > "$stage/MANIFEST"
+if [ "$layout" = current ]; then
+    if ! grep -F -x -- "${desktop_path#"$HOME/"}" "$stage/files" >/dev/null ||
+       ! grep -F -x -- '.local/bin/Abstraction Panel' "$stage/files" >/dev/null; then
+        echo "install.sh: the Linux package must include the Panel and its desktop entry" >&2
+        exit 1
+    fi
+    printf 'desktop %s\n' "$desktop_path" >> "$stage/MANIFEST"
+fi
 while IFS= read -r rel; do
     dst=$HOME/$rel
-    valid_path "$dst"
+    valid_path "$dst" "$desktop_path"
+    if [ "$layout" = current ] && [ -f "$dst" ] && ! owned_file "$dst" "$manifest" "$legacy_manifest"; then
+        echo "install.sh: existing file is modified or has no package receipt: $dst" >&2
+        exit 1
+    fi
     mkdir -p "$stage/new/$(dirname -- "$rel")" "$stage/backup/$(dirname -- "$rel")"
-    cp -- "$payload/$rel" "$stage/new/$rel"
+    from=$rel
+    if [ "$layout" = current ]; then
+        from=$(payload_rel "$rel")
+    fi
+    cp -- "$payload/$from" "$stage/new/$rel"
     case $rel in .local/bin/*|*.sh) chmod 755 "$stage/new/$rel";; *) chmod 644 "$stage/new/$rel";; esac
     if [ -f "$dst" ]; then cp -p -- "$dst" "$stage/backup/$rel"; fi
     digest=$(file_hash "$stage/new/$rel")
     printf '%s\nsha256 %s %s\n' "$dst" "$digest" "$dst" >> "$stage/MANIFEST"
 done < "$stage/files"
-# Preserve retired ownership separately. Old path-only ledgers supply no hash;
-# those files remain user-owned on uninstall and are reported explicitly.
-old_hash() (
-    wanted=$1; answer=-
-    while IFS= read -r entry || [ -n "$entry" ]; do
-        case "$entry" in 'sha256 '*) item=${entry#* }; hash=${item%% *}; path=${item#* }
-            if [ "$path" = "$wanted" ]; then
-                [ "$answer" = - ] || [ "$answer" = "$hash" ] || exit 1
-                answer=$hash
-            fi;; esac
-    done < "$manifest"
-    printf '%s\n' "$answer"
-)
-if [ -f "$manifest" ]; then
+# Stop the previous installation only after validating destinations. Check
+# the candidate writer before replacing payload or committing a new ledger.
+managed=no
+if command -v systemctl >/dev/null 2>&1 && manager show-environment >/dev/null 2>&1; then
+    managed=yes
+    if [ "$layout" = current ]; then
+        verify_unit_ownership "$manifest" "$legacy_manifest"
+    fi
+    stop_installed
+elif [ -f "$manifest" ] && grep -q '^timer yes$' "$manifest" ||
+     { [ "$layout" = current ] && [ -f "$legacy_manifest" ] && grep -q '^timer yes$' "$legacy_manifest"; }; then
+    echo "install.sh: registered user manager unavailable; payload retained" >&2
+    exit 1
+fi
+candidate=$payload/.local/bin/openabstractions
+if ! timeout --kill-after=2s 20s "$candidate" storage check; then
+    echo "install.sh: candidate cannot safely open retained runtime state; installed payload retained, services remain stopped" >&2
+    exit 1
+fi
+
+# Unchanged predecessor files can retire during the replacement transaction.
+# Changed files remain recorded as retired, so the new uninstaller
+# can recognize their ownership only if the original bytes return later.
+: > "$stage/retired-paths"
+retire_ledger() {
+    ledger=$1
+    [ -f "$ledger" ] || return 0
     while IFS= read -r entry || [ -n "$entry" ]; do
         case "$entry" in
-            /*) path=$entry; hash=$(old_hash "$path");;
+            /*) path=$entry; hash=$(manifest_hash "$ledger" "$path");;
             'retired '*) item=${entry#* }; hash=${item%% *}; path=${item#* };;
             *) continue;;
         esac
         rel=${path#"$HOME/"}
-        if ! grep -F -x -- "$rel" "$stage/files" >/dev/null; then
-            # Retire the package's former default registrations during upgrade,
-            # before the runtime can read them. Reuse replacement rollback.
-            case "$rel" in .local/bin/declarations/comfyui.json|.local/bin/declarations/lemonade.json|.local/bin/declarations/lmstudio.json|.local/bin/declarations/ollama.json)
+        if grep -F -x -- "$rel" "$stage/files" "$stage/retired-paths" >/dev/null; then
+            continue
+        fi
+        printf '%s\n' "$rel" >> "$stage/retired-paths"
+        remove=no
+        if [ "$layout" = current ] && [ -f "$path" ] && [ "$hash" != - ] && [ "$(file_hash "$path")" = "$hash" ]; then
+            remove=yes
+        fi
+        case "$rel" in
+            .local/bin/declarations/comfyui.json|.local/bin/declarations/lemonade.json|.local/bin/declarations/lmstudio.json|.local/bin/declarations/ollama.json)
                 if [ -f "$path" ] && retired_default_host "${path##*/}" "$(file_hash "$path")"; then
-                    mkdir -p "$stage/backup/$(dirname -- "$rel")"
-                    cp -p -- "$path" "$stage/backup/$rel"
-                    printf '%s\n' "$rel" >> "$stage/changed"
-                    rm -f -- "$path"
-                    echo "ok    removed retired default $path"
-                    continue
+                    remove=yes
                 fi;;
-            esac
+        esac
+        if [ "$remove" = yes ]; then
+            valid_path "$path" "$desktop_path"
+            mkdir -p "$stage/backup/$(dirname -- "$rel")"
+            cp -p -- "$path" "$stage/backup/$rel"
+            printf '%s\n' "$rel" >> "$stage/changed"
+            rm -f -- "$path"
+            echo "ok    removed retired file $path"
+        else
             printf 'retired %s %s\n' "$hash" "$path" >> "$stage/MANIFEST"
         fi
-    done < "$manifest"
+    done < "$ledger"
+}
+retire_ledger "$manifest"
+if [ "$layout" = current ]; then
+    retire_ledger "$legacy_manifest"
 fi
 printf 'timer %s\n' "$managed" >> "$stage/MANIFEST"
 while IFS= read -r rel; do
     dst=$HOME/$rel
-    valid_path "$dst"
+    valid_path "$dst" "$desktop_path"
+    if [ "$layout" = current ]; then
+        backup=$stage/backup/$rel
+        if [ -f "$backup" ]; then
+            [ -f "$dst" ] && [ "$(file_hash "$dst")" = "$(file_hash "$backup")" ] || {
+                echo "install.sh: existing file changed during replacement: $dst" >&2
+                exit 1
+            }
+        elif [ -e "$dst" ]; then
+            echo "install.sh: destination appeared during replacement: $dst" >&2
+            exit 1
+        fi
+    fi
     mkdir -p "$(dirname -- "$dst")"
     printf '%s\n' "$rel" >> "$stage/changed"
     mv -f -- "$stage/new/$rel" "$dst"
@@ -265,6 +318,15 @@ done < "$stage/files"
 ledger_changing=yes
 mv -f -- "$stage/MANIFEST" "$manifest"
 committed=yes
+if [ "$legacy_digest" != - ] && [ -f "$legacy_manifest" ]; then
+    validate_manifest "$legacy_manifest"
+    if [ "$(file_hash "$legacy_manifest")" != "$legacy_digest" ]; then
+        echo "install.sh: predecessor MANIFEST changed during replacement; retained for inspection" >&2
+        exit 1
+    fi
+    rm -f -- "$legacy_manifest"
+    rmdir -- "$legacy_share/dev" "$legacy_share" 2>/dev/null || true
+fi
 n=$(wc -l < "$stage/files" | tr -d ' ')
 echo "ok    $n files under $HOME"
 echo "ok    features installed:$selected"
@@ -305,8 +367,10 @@ case ":$PATH:" in
 esac
 
 echo
-echo "UNSIGNED. Nothing in this package is signed, and nothing verifies where it"
-echo "came from. Check the SHA256SUMS published beside it against what you have."
+if [ "$layout" = legacy ]; then
+    echo "UNSIGNED. Nothing in this package is signed, and nothing verifies where it"
+    echo "came from. Check the SHA256SUMS published beside it against what you have."
+fi
 echo
 echo "To remove everything this put on the machine, run exactly:"
 echo "    $share/uninstall.sh"

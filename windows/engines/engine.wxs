@@ -1,0 +1,165 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- One catalog engine's own installer (installer/engines/build_engine.py).
+     The core installer carries no catalog component (owner 2026-11-28,
+     CORE-INSTALLER-NO-CATALOG-COMPONENTS). This package adds one engine's
+     provider program, and its declaration when it has one, to the tools
+     folder of the installed core, in the core's own scope: everyone's
+     installation under Program Files when the machine has one, and the
+     account's under %LOCALAPPDATA%\Programs otherwise. The program then has
+     the standing of every program in that folder (mcp-gateway/product
+     standing.go), and the runtime reads the declaration from
+     tools\declarations as the installation's. The Panel finds the engine by
+     its program beside the Panel (monitor/internal/setup feature.go). -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Package Name="$(var.Title) for OpenAbstractions"
+           Manufacturer="OpenAbstractions"
+           Version="$(var.Version)"
+           UpgradeCode="$(var.UpgradeCode)"
+           Scope="perUserOrMachine"
+           InstallerVersion="500"
+           Compressed="yes">
+
+    <SummaryInformation Description="$(var.Title) for OpenAbstractions" />
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer $(var.Title) for OpenAbstractions is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/openabstractions" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+    <Property Id="MSIUSEREALADMINDETECTION" Value="1" />
+
+    <!-- The installed core records its version in the hive of its scope
+         (abstraction.wxs, RegistryRootForMe and RegistryRootForEveryone);
+         an everyone's core makes this package everyone's. -->
+    <Property Id="OAMACHINECORE" Secure="yes">
+      <RegistrySearch Id="MachineCoreVersion" Root="HKLM" Key="Software\OpenAbstractions\Abstraction"
+                      Name="version" Type="raw" Bitness="always64" />
+    </Property>
+    <!-- The installed core's tools folder, in either scope, wherever the person
+         put the core (abstraction.wxs RegistryRootFor*). Program Files and
+         the account's Programs folder are only its defaults. -->
+    <Property Id="OAMACHINETOOLS" Secure="yes">
+      <RegistrySearch Id="MachineCoreTools" Root="HKLM" Key="Software\OpenAbstractions\Abstraction"
+                      Name="tools" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="OAUSERTOOLS" Secure="yes">
+      <RegistrySearch Id="UserCoreTools" Root="HKCU" Key="Software\OpenAbstractions\Abstraction"
+                      Name="tools" Type="raw" />
+    </Property>
+    <!-- The package installs on a core of min_core or newer
+         (engines.tsv, ruling 2026-11-28 engine installers). FindRelatedProducts
+         finds that core by the core MSI's UpgradeCode in this package's scope,
+         and compares versions as Windows Installer does. -->
+    <Upgrade Id="$(var.CoreUpgradeCode)">
+      <UpgradeVersion Minimum="$(var.MinCore)" IncludeMinimum="yes" OnlyDetect="yes" Property="OACORE" />
+    </Upgrade>
+    <Launch Condition="Installed OR OACORE"
+            Message="Install OpenAbstractions $(var.MinCore) or newer before $(var.Title) for OpenAbstractions." />
+
+    <!-- The core's scope decides this package's: ALLUSERS=1 is everyone's
+         installation, and the package default (ALLUSERS=2 with
+         MSIINSTALLPERUSER=1) is the account's. Windows Installer fixes the
+         installation context, and with it the folders, when the execute
+         sequence starts, so the choice is made in the UI sequence; a quiet
+         install names it on its command line. A quiet install for the
+         account beside everyone's core would place the program where the
+         Panel never looks, and it stops with the sentence that names the
+         remedy (the Sandbox check of 2026-11-28 placed it under the
+         administrator's AppData). The search runs before FindRelatedProducts
+         so an upgrade finds its predecessor in that scope. -->
+    <InstallUISequence>
+      <AppSearch Before="FindRelatedProducts" />
+    </InstallUISequence>
+    <InstallExecuteSequence>
+      <AppSearch Before="FindRelatedProducts" />
+      <Custom Action="RefuseAccountScope" After="AppSearch" Condition="OAMACHINECORE AND NOT ALLUSERS AND NOT Installed" />
+    </InstallExecuteSequence>
+    <SetProperty Id="ALLUSERS" Value="1" After="AppSearch" Sequence="ui"
+                 Condition="OAMACHINECORE AND NOT Installed" />
+    <CustomAction Id="RefuseAccountScope"
+                  Error="OpenAbstractions is installed for everyone on this computer, so install $(var.Title) for OpenAbstractions for everyone too: open the installer, or pass ALLUSERS=1 to a quiet install." />
+    <SetDirectory Id="APPLICATIONFOLDER" Value="[LocalAppDataFolder]Programs\OpenAbstractions" Sequence="both"
+                  Condition="ALLUSERS&lt;&gt;1" />
+    <!-- The program goes into the core's own tools folder. Windows Installer
+         resolves the standard folders for the account's context when the
+         package opens, so everyone's Program Files cannot come from them
+         (the Sandbox check of 2026-11-28 placed it under the administrator's
+         AppData); the core's record names the folder. -->
+    <SetProperty Action="SetMachineToolsFolder" Id="ToolsFolder" Value="[OAMACHINETOOLS]" After="CostInitialize"
+                 Sequence="both" Condition="ALLUSERS=1 AND OAMACHINETOOLS AND NOT Installed" />
+    <SetProperty Action="SetUserToolsFolder" Id="ToolsFolder" Value="[OAUSERTOOLS]" After="CostInitialize"
+                 Sequence="both" Condition="ALLUSERS&lt;&gt;1 AND OAUSERTOOLS AND NOT Installed" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="APPLICATIONFOLDER" Name="OpenAbstractions">
+        <Directory Id="ToolsFolder" Name="tools">
+          <Directory Id="DeclarationsFolder" Name="declarations" />
+        </Directory>
+        <?if $(var.OffersComponent) != "" ?>
+        <!-- The package's model offers sit outside the checked executable
+             folder, in a folder of this version (rulings AI and AK). The
+             component code derives from the UpgradeCode and the version
+             (build_engine.py engine_component), and the runtime asks Windows
+             Installer for this exact component of this exact product. -->
+        <Directory Id="EnginesFolder" Name="engines">
+          <Directory Id="EngineOffersRoot" Name="$(var.Engine)">
+            <Directory Id="EngineOffersParent" Name="offers">
+              <Directory Id="EngineOffersFolder" Name="$(var.Version)" />
+            </Directory>
+          </Directory>
+        </Directory>
+        <?endif?>
+      </Directory>
+    </StandardDirectory>
+
+    <ComponentGroup Id="EngineFiles">
+      <?if $(var.ProgramComponent) != "" ?>
+      <!-- The program's component code derives from the UpgradeCode and the
+           version like the offers' (build_engine.py engine_component). The
+           runtime reads the offers only when Windows Installer names this
+           component of the same product in the machine tools folder. -->
+      <Component Directory="ToolsFolder" Guid="$(var.ProgramComponent)">
+        <File Id="program" Source="payload/tools/$(var.Program)" KeyPath="yes" />
+      </Component>
+      <?else?>
+      <Component Directory="ToolsFolder">
+        <File Id="program" Source="payload/tools/$(var.Program)" KeyPath="yes" />
+      </Component>
+      <?endif?>
+      <?if $(var.Declaration) != "" ?>
+      <Component Directory="DeclarationsFolder">
+        <File Id="declaration" Source="payload/tools/declarations/$(var.Declaration)" KeyPath="yes" />
+      </Component>
+      <?endif?>
+      <?if $(var.OffersComponent) != "" ?>
+      <Component Directory="EngineOffersFolder" Guid="$(var.OffersComponent)">
+        <File Id="offers" Name="models.json" Source="payload/offers/models.json" KeyPath="yes" />
+      </Component>
+      <?endif?>
+    </ComponentGroup>
+
+    <?if $(var.Unlock) = yes ?>
+    <!-- The provider makes the engine folders it installs read-only for the
+         account (inference CONTRACT.md INF-F3). A real removal of this
+         package, never an upgrade and never an elevated removal of an
+         account installation, first gives the removing account's folders
+         back. A failure never stops the removal. -->
+    <CustomAction Id="UnlockEngine" FileRef="program" ExeCommand="engine unlock"
+                  Execute="immediate" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="UnlockEngine" Before="RemoveFiles"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND NOT (AdminUser AND NOT ALLUSERS)" />
+    </InstallExecuteSequence>
+    <?endif?>
+
+    <Feature Id="Engine" Level="1" AllowAdvertise="no" Title="$(var.Title)">
+      <ComponentGroupRef Id="EngineFiles" />
+    </Feature>
+
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="license.rtf" />
+
+  </Package>
+</Wix>

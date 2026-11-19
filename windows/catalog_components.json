@@ -1,0 +1,9 @@
+{
+  "comment": "The Panel catalog's apps and engines, which no core package carries (owner 2026-11-28, CORE-INSTALLER-NO-CATALOG-COMPONENTS). apps: the catalog's application choices. providers: each engine choice's provider name and the provider program that serves it. monitor/internal/setup TestCatalogComponentsRosterMatchesCatalog derives both from the compiled catalog and the product component table and fails when this file differs. installer/catalog_components.py reads it.",
+  "apps": ["comfyui", "opencode"],
+  "providers": [
+    {"name": "lemonade-image", "program": "lemonaded"},
+    {"name": "pytorch-image", "program": "pytorchd"},
+    {"name": "thenoise-image", "program": "thenoise-provider"}
+  ]
+}

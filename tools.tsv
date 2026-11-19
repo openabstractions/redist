@@ -20,9 +20,11 @@
 >		not packages: asking it for .../go/cmd/dl answers 404 whatever the
 >		version, and a check that cannot tell that from a deleted tag is
 >		not a check
-> feature	service | tools | localstores | modelhost | lemonadeimage | pytorchimage | mcpgateway — the
+> feature	service | tools | localstores | modelhost | mcpgateway — the
 >		installer feature that installs it; optional feature defaults stay
->		in the Windows and POSIX package definitions
+>		in the Windows and POSIX package definitions. The core builds no
+>		catalog engine (installer/catalog_components.json); each engine's
+>		program builds with its own installer (installer/engines/)
 > subsystem	console | windows. "windows" appends -H=windowsgui to the link,
 >		which is the only way to build an image the loader gives no
 >		console, and it is also what says the row is a Windows image and
@@ -42,11 +44,9 @@ path	module	package	feature	subsystem
 Abstraction Panel.exe	github.com/openabstractions/abstractions/monitor@v0.8.1	.	tools	windows
 OpenAbstractions Presenter.exe	github.com/openabstractions/abstractions/monitor@v0.8.1	.	tools	windows
 inventoryd.exe	github.com/openabstractions/abstraction-storage-over-local-stores/go@v0.8.1	cmd/inventoryd	localstores	console
-lemonaded.exe	github.com/openabstractions/abstraction-provider-lemonade/go@v0.8.1	cmd/lemonaded	lemonadeimage	console
 modelhostd.exe	github.com/openabstractions/abstraction-provider-modelhost/go@v0.8.1	cmd/modelhostd	modelhost	console
 modelpack.exe	github.com/openabstractions/abstraction-provider-kit/go@v0.8.1	cmd/modelpack	service	console
 openabstractions-mcp.exe	github.com/openabstractions/abstractions/mcp-gateway@v0.8.1	.	mcpgateway	console
 openabstractions.exe	github.com/openabstractions/abstractions/serve@v0.8.1	.	service	console
 openabstractionsw.exe	github.com/openabstractions/abstractions/serve@v0.8.1	.	service	windows
 openabstractions-system.exe	github.com/openabstractions/abstractions/serve@v0.8.1	system	service	windows
-pytorchd.exe	github.com/openabstractions/abstraction-provider-pytorch/go@v0.8.1	cmd/pytorchd	pytorchimage	console

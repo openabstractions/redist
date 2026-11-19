@@ -40,8 +40,13 @@ def metadata(source: Path, license_file: Path, release_version: str | None = Non
         raise ValueError("pure wheel source has an unreviewed distribution or version")
     packages = {path.relative_to(source).as_posix(): path.read_bytes()
                 for path in (source / "abstraction").rglob("*.py") if path.is_file()}
-    find = document.get('tool', {}).get('setuptools', {}).get('packages', {}).get('find', {})
-    include, exclude = find.get('include', []), find.get('exclude', [])
+    declared = document.get('tool', {}).get('setuptools', {}).get('packages', {})
+    if isinstance(declared, list):
+        # An explicit package list names packages exactly.
+        include, exclude = declared, []
+    else:
+        find = declared.get('find', {}) if isinstance(declared, dict) else {}
+        include, exclude = find.get('include', []), find.get('exclude', [])
     if any(not isinstance(patterns, list) or any(not isinstance(p, str) for p in patterns)
            for patterns in (include, exclude)):
         raise ValueError('pure wheel package discovery patterns are invalid')
@@ -110,7 +115,7 @@ def metadata(source: Path, license_file: Path, release_version: str | None = Non
             marker += f'extra == "{extra}"'
         return requirement + ('; ' + marker if marker else '')
     dist_info = name.replace("-", "_") + "-" + version + ".dist-info"
-    lines = ["Metadata-Version: 2.1", f"Name: {name}", f"Version: {version}",
+    lines = ["Metadata-Version: 2.4", f"Name: {name}", f"Version: {version}",
              f"Summary: {project.get('description', '')}",
              f"Requires-Python: {project['requires-python']}", "License-File: LICENSE"]
     for dependency in project.get("dependencies", []):
@@ -132,8 +137,9 @@ def metadata(source: Path, license_file: Path, release_version: str | None = Non
     packages[f"{dist_info}/WHEEL"] = (
         "Wheel-Version: 1.0\nGenerator: py_pure_wheels\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
     ).encode()
-    packages[f"{dist_info}/LICENSE"] = license_file.read_bytes()
-    if not packages[f"{dist_info}/LICENSE"]:
+    license_path = f"{dist_info}/licenses/LICENSE"
+    packages[license_path] = license_file.read_bytes()
+    if not packages[license_path]:
         raise ValueError("pure wheel has an empty license")
     rows = [[path, record_hash(data), str(len(data))] for path, data in sorted(packages.items())]
     rows.append([f"{dist_info}/RECORD", "", ""])
@@ -152,6 +158,7 @@ def build(source: Path, license_file: Path, output: Path, version: str | None = 
     with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, data in sorted(files.items()):
             info = zipfile.ZipInfo(name, ZIP_TIME)
+            info.create_system = 3  # Match the native wheel producer on every host.
             info.compress_type = zipfile.ZIP_DEFLATED
             archive.writestr(info, data)
     check(target, version)

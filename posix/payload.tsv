@@ -1,6 +1,8 @@
 > Every file the Linux and macOS packages install, and where it lands.
 >
-> platform	both | linux | macos
+> platform	both | linux | linux-current | macos
+>		linux-current adds rows for the x64 release layout. In that layout
+>		Linux share files move from .local/share/abstraction to .local/share/openabstractions.
 > feature	service | localstores | modelhost | mcpgateway
 >		Which selectable part of the package puts this file there, the
 >		Windows package's features under the names the two POSIX routes
@@ -12,9 +14,9 @@
 >		POSIX engine archive is pinned and qualified — the declaration is
 >		written later by openabstractions models host, so
 >		this package ships none; mcpgateway, the stdio MCP server,
->		installed only when asked for. localstores and modelhost are
->		Linux rows: native providers are not available on macOS in 0.4.0,
->		because their caller check needs an XPC endpoint there.
+>		installed only when asked for. On macOS a runtime on Mach
+>		services starts both, and each hands it an anonymous XPC endpoint
+>		(macOS ruling A4).
 >		On Linux install.sh reads the FEATURES file this column generates
 >		and installs the chosen ones. On macOS each optional feature is
 >		its own component package and its own choice in the installer
@@ -39,8 +41,8 @@
 >
 > The Panel is here for macOS: the app bundle's own files, in
 > the service feature like the Windows package's Tools bundling, because it is
-> not a person's choice, only whether it built. It is not here for Linux, which
-> ships no GUI (research/panel-native/DECISION.md). The C++ header is not here
+> not a person's choice, only whether it built. The current Linux package
+> carries the Panel program and desktop entry. The C++ header is not here
 > either — bindings/download-over-curl publishes from nowhere. The Windows
 > package gates it away and says so; that one row carries no path here, and the
 > release notes name it.
@@ -74,13 +76,19 @@ macos		service	.local/bin/Abstraction Panel.app/Contents/Resources/OA_APPLICATIO
 macos		service	.local/bin/Abstraction Panel.app/Contents/MacOS/panel		gobuild		charter		monitor						755
 macos		service	.local/bin/Abstraction Panel.app/Contents/MacOS/Abstraction Panel	swiftbuild	charter		monitor/macos/PanelLauncher.swift		755
 linux		service	.local/share/abstraction/FEATURES				generated	posix		-						644
+linux-current	service	.local/bin/Abstraction Panel					gobuild	charter	monitor					755
+linux-current	service	.local/share/applications/com.openabstractions.Panel.desktop	authored	posix	linux/com.openabstractions.Panel.desktop	644
+linux-current	service	.local/share/icons/hicolor/48x48/apps/com.openabstractions.Panel.png	copy	charter	monitor/icon/mark-48.png	644
+linux-current	service	.local/share/icons/hicolor/128x128/apps/com.openabstractions.Panel.png	copy	charter	monitor/icon/mark-128.png	644
+linux-current	service	.local/share/icons/hicolor/256x256/apps/com.openabstractions.Panel.png	copy	charter	monitor/icon/mark-256.png	644
+linux-current	service	.local/share/icons/hicolor/512x512/apps/com.openabstractions.Panel.png	copy	charter	monitor/icon/mark-512.png	644
 both	service	.local/bin/openabstractions	gobuild	charter	serve	755
 both	service	.local/bin/modelpack	gobuild	modelpack	go/cmd/modelpack	755
 linux	service	.config/systemd/user/abstraction-runtime.service	authored	posix	linux/abstraction-runtime.service	644
 linux	service	.local/share/abstraction/lifecycle.sh	authored	posix	linux/lifecycle.sh	644
 
 macos	service	.local/share/abstraction/lifecycle.sh	authored	posix	macos/lifecycle.sh	644
-linux	localstores	.local/bin/inventoryd	gobuild	localstores	go/cmd/inventoryd	755
-linux	localstores	.local/bin/declarations/local-stores.json	authored	posix	declarations/local-stores.json	644
-linux	modelhost	.local/bin/modelhostd	gobuild	modelhost	go/cmd/modelhostd	755
+both	localstores	.local/bin/inventoryd	gobuild	localstores	go/cmd/inventoryd	755
+both	localstores	.local/bin/declarations/local-stores.json	authored	posix	declarations/local-stores.json	644
+both	modelhost	.local/bin/modelhostd	gobuild	modelhost	go/cmd/modelhostd	755
 both	mcpgateway	.local/bin/openabstractions-mcp	gobuild	charter	mcp-gateway	755

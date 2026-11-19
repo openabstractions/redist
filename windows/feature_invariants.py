@@ -17,8 +17,6 @@ FEATURE_NAMES = {
     "tools": "Tools",
     "localstores": "LocalStores",
     "modelhost": "ModelHost",
-    "lemonadeimage": "LemonadeImage",
-    "pytorchimage": "PyTorchImage",
     "mcpgateway": "McpGateway",
     "developer": "Developer",
     "path": "Path",
