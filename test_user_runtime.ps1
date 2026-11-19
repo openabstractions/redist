@@ -510,67 +510,61 @@ public static class OASoakFileIdentity {
 }
 '@
     }
-    # storage/go/layout/account_data.go recordsLog and logging/go/retention.go.
+    # storage/go/layout/account_data.go recordsLog; the logging service keeps its
+    # history as gzip segments in records.jsonl.history (service/store/tiered_store.go).
     $root=Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData,[Environment+SpecialFolderOption]::DoNotVerify)) 'openabstractions\logging'
-    return @{root=$root;started=[DateTime]::Now;held=[ordered]@{};tail=[Collections.Generic.List[string]]::new()}
+    return @{root=$root;history=(Join-Path $root 'records.jsonl.history');started=[DateTime]::Now;held=[ordered]@{};newest=''}
 }
+# Each interval lists the history segments and copies the new gzip bytes of every
+# held segment by file identity and offset. The newest segment grows by one gzip
+# member per batch. A held segment that leaves retention stays readable through
+# its handle and keeps its rows. release/soak_logs.py decodes the members.
 function Get-InstalledSoakLogInterval($State,[int]$Index,[string]$Evidence) {
     for($parent=Get-Item -LiteralPath $State.root -Force;$parent;$parent=$parent.Parent){
         if($parent.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Linked runtime log root or ancestor'}
     }
-    $active=Join-Path $State.root 'records.jsonl'
-    $paths=@()
-    $history=Join-Path $State.root 'records.jsonl.history'
-    if(Test-Path -LiteralPath $history){
-        $item=Get-Item -LiteralPath $history -Force
+    $names=@()
+    if(Test-Path -LiteralPath $State.history){
+        $item=Get-Item -LiteralPath $State.history -Force
         if(-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Linked soak log history'}
-        $paths+=@(Get-ChildItem -LiteralPath $history -File | Where-Object {$_.Name -cmatch '^\d{20}\.jsonl$'} | Sort-Object Name | ForEach-Object {$_.FullName})
+        $names=@(Get-ChildItem -LiteralPath $State.history -File -Force | Where-Object {$_.Name -cmatch '^\d{20}\.jsonl\.gz$'} | Sort-Object Name | ForEach-Object {$_.Name})
     }
-    # The logging service creates its records file with its first record; until then an
-    # interval holds none.
-    if(Test-Path -LiteralPath $active){$paths+= $active}
-    if($paths.Count -gt 128){throw 'Unbounded runtime log inventory'}
-    foreach($path in $paths){
-        $item=Get-Item -LiteralPath $path -Force
+    if($names.Count -gt 128){throw 'Unbounded runtime log inventory'}
+    $listed=@()
+    foreach($name in $names){
+        $path=Join-Path $State.history $name
+        # A segment removed by retention between the listing and its open was never held.
+        try{$item=Get-Item -LiteralPath $path -Force -ErrorAction Stop}catch [Management.Automation.ItemNotFoundException]{continue}
         if($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Linked runtime log file'}
-        $stream=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try{$stream=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))}
+        catch [IO.FileNotFoundException]{continue}
         try {
             $id=[OASoakFileIdentity]::Read($stream.SafeFileHandle)
-            if(-not $State.held.Contains($id)){
+            if($State.held.Contains($id)){
+                if($State.held[$id].source -cne $path){throw 'Runtime log segment changed its name'}
+            }else{
+                # Segment names are uncompressed offsets. A new file at an older
+                # name is a rewritten segment, whose rows were already captured.
+                if($State.held.Count -and $name -cle $State.newest){throw 'Runtime log segment replaced during soak'}
                 if($State.held.Count -ge 128){throw 'Unbounded retained runtime log handles'}
-                $State.held[$id]=@{stream=$stream;source=$path;pending=[byte[]]@()};$stream=$null
+                $State.held[$id]=@{stream=$stream;source=$path};$stream=$null
+                $State.newest=$name
             }
         }finally{if($stream){$stream.Dispose()}}
+        $listed+=$name
     }
-    $rows=@();$errors=0;$warnings=0
+    $rows=@()
     foreach($id in @($State.held.Keys)){
         $entry=$State.held[$id];$stream=$entry.stream
         $start=$stream.Position;$length=$stream.Length-$start
-        if($length -lt 0 -or $length -gt 268435456){throw 'Runtime log truncated or interval exceeds256MiB'}
+        if($length -lt 0 -or $stream.Length -gt 268435456){throw 'Runtime log truncated or exceeds256MiB'}
         $chunk=New-Object byte[] ([int]$length)
         $offset=0
         while($offset -lt $chunk.Length){$n=$stream.Read($chunk,$offset,$chunk.Length-$offset);if($n -le 0){throw 'Runtime log shortened during read'};$offset+=$n}
-        $capture=$Evidence+'.logs-'+$Index+'-'+$id+'.jsonl'
+        $capture=$Evidence+'.logs-'+$Index+'-'+$id+'.gz'
         $out=[IO.File]::Open($capture,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
         try{$out.Write($chunk,0,$chunk.Length)}finally{$out.Dispose()}
         $rows+= [ordered]@{identity=$id;source=$entry.source;start=$start;end=$stream.Position;capture=$capture}
-        # Copy bytes directly; PowerShell array addition boxes every byte.
-        $combined=New-Object byte[] ($entry.pending.Length+$chunk.Length)
-        [Array]::Copy($entry.pending,0,$combined,0,$entry.pending.Length)
-        [Array]::Copy($chunk,0,$combined,$entry.pending.Length,$chunk.Length)
-        $last=[Array]::LastIndexOf($combined,[byte]10)
-        if($last -ge 0){
-            $text=[Text.UTF8Encoding]::new($false,$true).GetString($combined,0,$last+1)
-            foreach($line in @($text.Split([char]10) | Select-Object -SkipLast 1)){
-                $line=$line.TrimEnd([char]13);$record=$line|ConvertFrom-Json
-                if($record.level -isnot [int] -and $record.level -isnot [long]){throw 'Runtime log severity is not numeric'}
-                if($record.level -ge 8){$errors++}elseif($record.level -ge 4){$warnings++}
-                $State.tail.Add($line)
-                if($State.tail.Count -gt 50){$State.tail.RemoveAt(0)}
-            }
-            $entry.pending=New-Object byte[] ($combined.Length-$last-1)
-            [Array]::Copy($combined,$last+1,$entry.pending,0,$entry.pending.Length)
-        }else{$entry.pending=$combined}
     }
     # The logging implementation has no separate crash store. Inventory its
     # actual root; retain Application Error and WER report XML for these images.
@@ -587,7 +581,7 @@ function Get-InstalledSoakLogInterval($State,[int]$Index,[string]$Evidence) {
     $crash=$Evidence+'.logs-'+$Index+'-crash.json'
     [IO.File]::WriteAllText($crash,(@{logging_root=$State.root;logging_crash_files=$crashFiles;wer_events=$events}|ConvertTo-Json -Depth 8),[Text.UTF8Encoding]::new($false))
     if($crashFiles.Count -or $events.Count){throw 'Runtime crash observation during installed soak'}
-    return [ordered]@{index=$Index;files=$rows;errors=$errors;warnings=$warnings;crash_capture=$crash}
+    return [ordered]@{index=$Index;segments=@($listed);files=@($rows);crash_capture=$crash}
 }
 function Assert-InstalledRuntimeSoak([string]$Central,[string]$RuntimeHash,[string]$SupervisorHash,
     [string]$Sid,[int]$Seconds,[string]$Evidence,[string[]]$InputPaths,[string]$Version='0.8.0') {
@@ -607,7 +601,7 @@ function Assert-InstalledRuntimeSoak([string]$Central,[string]$RuntimeHash,[stri
         $report.inputs=$inputs
         if($Version -match '^\d+\.\d+\.\d+$' -and [version]$Version -ge [version]'0.8.1'){
             $logState=New-InstalledSoakLogState
-            $report.logs=[ordered]@{schema=1;root=$logState.root;intervals=@();last50=@()}
+            $report.logs=[ordered]@{schema=2;root=$logState.root;intervals=@()}
         }
         $held=Get-InstalledSoakProcesses $Central $RuntimeHash $SupervisorHash $Sid
         $report.processes=@($held | Select-Object role,pid,parent,birth,handle_birth,session,sid,path,command,sha256)
@@ -621,9 +615,6 @@ function Assert-InstalledRuntimeSoak([string]$Central,[string]$RuntimeHash,[stri
             Assert-InstalledSoakProcesses $held $Sid
             if($logState){
                 $report.logs.intervals+=Get-InstalledSoakLogInterval $logState $sample $Evidence
-                $report.logs.last50=@($logState.tail)
-                $counts=@($report.logs.intervals | ForEach-Object {$_.errors})
-                if($counts.Count -ge 4 -and $counts[-4] -lt $counts[-3] -and $counts[-3] -lt $counts[-2] -and $counts[-2] -lt $counts[-1]){throw 'Runtime ERROR count grew in each of the last three intervals'}
             }
             if ((ConvertTo-Json -InputObject (Get-InstalledSoakInputs $InputPaths) -Depth 5 -Compress) -cne
                 (ConvertTo-Json -InputObject $inputs -Depth 5 -Compress)) { throw 'Soak candidate or declared input bytes changed' }
@@ -639,7 +630,7 @@ function Assert-InstalledRuntimeSoak([string]$Central,[string]$RuntimeHash,[stri
         }
         if ($report.result -cne 'pass') { throw 'Soak sample bound exhausted before the full observed duration' }
     } catch { $failure=$_; $report.failure=$_.Exception.Message } finally {
-        if($logState){foreach($entry in $logState.held.Values){if($entry.pending.Length){$report.result='fail';if(-not $failure){$failure='Incomplete runtime log record at soak end'}};$entry.stream.Dispose()}}
+        if($logState){foreach($entry in $logState.held.Values){$entry.stream.Dispose()}}
         foreach ($entry in $held) { $entry.handle.Dispose() }
         [IO.File]::WriteAllText($Evidence,($report | ConvertTo-Json -Depth 10),[Text.UTF8Encoding]::new($false))
     }
