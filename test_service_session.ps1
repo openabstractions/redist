@@ -1,5 +1,7 @@
 param(
-    [ValidateSet('Verify','VerifyRemoved','Cleanup','ValidateOnly')][string]$Mode = 'ValidateOnly',
+    # SignOn signs the fresh account on over loopback RDP, records its session and
+    # exits; it awaits no supervisor. A demand-start template starts none at sign-in.
+    [ValidateSet('Verify','SignOn','VerifyRemoved','Cleanup','ValidateOnly')][string]$Mode = 'ValidateOnly',
     [string]$StatePath = (Join-Path $env:TEMP 'oa-service-session.json'),
     # Verify only: once the SCM-created instance serves a ready runtime, run this
     # application as the session's account from CommandDirectory, which must lie
@@ -706,6 +708,7 @@ if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') { throw 'Use pow
 if (Test-Path $StatePath) { throw 'State already exists; clean previous fixture first' }
 if (-not $CommandPath -and ($CommandDirectory -or $CommandArguments.Count)) { throw 'CommandDirectory and CommandArguments need -CommandPath' }
 if ($ActivateRuntime -and ($ExpectedImage -cne 'openabstractionsw.exe' -or $CommandPath)) { throw 'Current RDP activation requires its fixed installed runtime and bounded recovery journey' }
+if ($Mode -eq 'SignOn' -and ($ActivateRuntime -or $CommandPath)) { throw 'SignOn only signs the account on; it runs no activation or command' }
 # Resolved before anything changes, so a bad hook changes nothing.
 $sessionCommand = if ($CommandPath) { Resolve-SessionCommand $CommandPath $CommandDirectory } else { $null }
 $started = Get-Date
@@ -777,6 +780,13 @@ try {
     $form.WindowState = 'Minimized'
     if ($session -eq (Get-Process -Id $PID).SessionId) { throw 'Fresh account reused runner session' }
     try{Write-SessionInitialProgramObservation $client $null 'after-logon' $session}catch{Write-Warning 'RDP initial-program observation unavailable'}
+    if ($Mode -eq 'SignOn') {
+        # The finally block disconnects the client; the session stays signed on.
+        $state.Session = $session
+        $state | ConvertTo-Json | Set-Content -Encoding UTF8 $StatePath
+        Write-Diagnostic "ok: $user signed on in session $session"
+        exit 0
+    }
     if($activation){
         # Runner-side readback can observe the exact RDP logon even if the
         # limited Interactive Task token cannot query that LSA record itself.

@@ -1452,9 +1452,11 @@ jobs:
       # The published release an upgrade is qualified from. The fixture picks
       # predecessor activation from this version.
       CANDIDATE_VERSION: ${{ needs.candidate.outputs.version }}
-      PREDECESSOR_RELEASE: v0.2.0
-      PREDECESSOR_VERSION: 0.2.0
-      PREDECESSOR_SHA256_EXPECTED: 274816ade8e8294be9801d2ca519c22e24d68808c1427609d161aa44dc528fd4
+      # 0.8.1 is the latest published release, and serve/upgrade_predecessors.json
+      # lists its programs, so a rollback can prove and restart them.
+      PREDECESSOR_RELEASE: v0.8.1
+      PREDECESSOR_VERSION: 0.8.1
+      PREDECESSOR_SHA256_EXPECTED: d34dd987e77cb9cc872c7c86bd00fcfa94b7559a9967a51c171c6b81c5331534
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
@@ -1601,29 +1603,32 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh release download $env:PREDECESSOR_RELEASE --repo openabstractions/redist --pattern abstraction-x64.msi --pattern SHA256SUMS --dir predecessor
+          gh release download $env:PREDECESSOR_RELEASE --repo openabstractions/redist --pattern "abstraction-$($env:PREDECESSOR_VERSION)-x64.msi" --pattern SHA256SUMS --dir predecessor
           if ($LASTEXITCODE -ne 0) { throw 'Published predecessor download failed' }
       - name: verify predecessor checksum
         shell: python
         run: |
           import hashlib, json, os, pathlib, re
-          package = pathlib.Path('predecessor/abstraction-x64.msi')
+          version = os.environ['PREDECESSOR_VERSION']
+          package = pathlib.Path('predecessor/abstraction-' + version + '-x64.msi')
           if not package.is_file() or package.stat().st_size == 0:
               raise SystemExit('Published predecessor MSI is missing or empty')
           entries = []
           for line in pathlib.Path('predecessor/SHA256SUMS').read_text().splitlines():
-              match = re.fullmatch(r'([0-9a-f]{64}) [ *]abstraction-x64\.msi', line)
+              match = re.fullmatch(r'([0-9a-f]{64}) [ *]' + re.escape(package.name), line)
               if match:
                   entries.append(match[1])
           actual = hashlib.sha256(package.read_bytes()).hexdigest()
           if entries != [actual]:
               raise SystemExit('Published predecessor checksum is absent, duplicated or mismatched')
           if actual != os.environ['PREDECESSOR_SHA256_EXPECTED']:
-              raise SystemExit('Published predecessor differs from the reviewed 0.2.0 MSI')
+              raise SystemExit('Published predecessor differs from the reviewed ' + version + ' MSI')
           release = os.environ['PREDECESSOR_RELEASE']
-          if release != 'v'+os.environ['PREDECESSOR_VERSION']:
+          if release != 'v'+version:
               raise SystemExit('The predecessor release and the version the fixture asserts name different versions')
           pathlib.Path('predecessor-source.json').write_text(json.dumps({'release': release, 'repository': 'openabstractions/redist', 'file': package.name, 'sha256': actual}, indent=2))
+          # The later steps read the verified package at one fixed path.
+          package.replace('predecessor/abstraction-x64.msi')
           with open(os.environ['GITHUB_ENV'], 'a') as output:
               output.write('PREDECESSOR_SHA256='+actual+'\n')
       - name: prepare the forced-failure machine candidate
@@ -1632,6 +1637,14 @@ jobs:
           New-Item -ItemType Directory -Force failing | Out-Null
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File user-fixture/test_user_runtime.ps1 -Mode FailingCandidate -MsiPath (Resolve-Path pkg/abstraction-x64.msi).Path -Output (Join-Path (Resolve-Path failing).Path 'abstraction-x64.msi')
           if ($LASTEXITCODE -ne 0) { throw "Forced-failure candidate preparation exited $LASTEXITCODE" }
+      # Each per-user Verify step's timeout is the fixture's own bound for it,
+      # so the fixture's bounded child reports a stall before the step ends.
+      - name: per-user fixture step bounds
+        id: user-bounds
+        shell: pwsh
+        run: |
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File user-fixture/test_user_runtime.ps1 -Mode Bounds | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { throw "Per-user fixture bounds exited $LASTEXITCODE" }
 
       - name: configure disposable consumer MSI policy
         shell: pwsh
@@ -1664,7 +1677,7 @@ jobs:
           exit 0
       - name: private non-admin installation and cross-tool compatibility
         shell: pwsh
-        timeout-minutes: 8
+        timeout-minutes: ${{ fromJSON(steps.user-bounds.outputs.fresh) }}
         env:
           PRODUCER_MODE: ${{ inputs.producer_mode }}
         run: |
@@ -1678,7 +1691,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Per-user release verification exited $LASTEXITCODE" }
       - name: private non-admin predecessor upgrade and reinstall
         shell: pwsh
-        timeout-minutes: 12
+        timeout-minutes: ${{ fromJSON(steps.user-bounds.outputs.upgrade) }}
         run: |
           $version = '${{ inputs.version }}'.Substring(1)
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File user-fixture/test_user_runtime.ps1 -Mode Verify -MsiPath (Resolve-Path pkg/abstraction-x64.msi).Path -PredecessorMsiPath (Resolve-Path predecessor/abstraction-x64.msi).Path -PredecessorSHA256 $env:PREDECESSOR_SHA256 -PredecessorVersion $env:PREDECESSOR_VERSION -ExpectedVersion $version -ResultDirectory user-upgrade-diagnostics
@@ -1701,7 +1714,7 @@ jobs:
       # activation refuses an elevated token. The next step holds that case.
       - name: private non-admin upgrade of a predecessor in a non-default folder
         shell: pwsh
-        timeout-minutes: 12
+        timeout-minutes: ${{ fromJSON(steps.user-bounds.outputs.upgrade) }}
         run: |
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File user-fixture/test_user_runtime.ps1 -Mode Verify -MsiPath (Resolve-Path pkg/abstraction-x64.msi).Path -PredecessorMsiPath (Resolve-Path predecessor/abstraction-x64.msi).Path -PredecessorSHA256 $env:PREDECESSOR_SHA256 -PredecessorVersion $env:PREDECESSOR_VERSION -ExpectedVersion $env:CANDIDATE_VERSION -PredecessorElsewhere -ResultDirectory user-elsewhere-diagnostics
           if ($LASTEXITCODE -ne 0) { throw "Non-default-folder upgrade verification exited $LASTEXITCODE" }
@@ -1709,7 +1722,7 @@ jobs:
 
       - name: private non-admin forced failed upgrade rolls back to the running predecessor
         shell: pwsh
-        timeout-minutes: 12
+        timeout-minutes: ${{ fromJSON(steps.user-bounds.outputs.upgrade) }}
         run: |
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File user-fixture/test_user_runtime.ps1 -Mode Verify -MsiPath (Resolve-Path pkg/abstraction-x64.msi).Path -PredecessorMsiPath (Resolve-Path predecessor/abstraction-x64.msi).Path -PredecessorSHA256 $env:PREDECESSOR_SHA256 -PredecessorVersion $env:PREDECESSOR_VERSION -ExpectedVersion $env:CANDIDATE_VERSION -FailUpgrade -ResultDirectory user-failed-upgrade-diagnostics
           if ($LASTEXITCODE -ne 0) { throw "Forced failed upgrade verification exited $LASTEXITCODE" }
@@ -1718,14 +1731,14 @@ jobs:
 
       - name: private non-admin same-version forced failure restarts the host
         shell: pwsh
-        timeout-minutes: 12
+        timeout-minutes: ${{ fromJSON(steps.user-bounds.outputs.fresh) }}
         run: |
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File user-fixture/test_user_runtime.ps1 -Mode Verify -MsiPath (Resolve-Path pkg/abstraction-x64.msi).Path -FailSameVersion -ResultDirectory user-same-version-diagnostics
           if ($LASTEXITCODE -ne 0) { throw "Same-version forced failure verification exited $LASTEXITCODE" }
 
       - name: an unscoped install lands in one scope, not half of each
         shell: pwsh
-        timeout-minutes: 8
+        timeout-minutes: ${{ fromJSON(steps.user-bounds.outputs.fresh) }}
         run: |
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File user-fixture/test_user_runtime.ps1 -Mode Verify -MsiPath (Resolve-Path pkg/abstraction-x64.msi).Path -Unscoped -ResultDirectory user-unscoped-diagnostics
           if ($LASTEXITCODE -ne 0) { throw "Unscoped non-admin install verification exited $LASTEXITCODE" }
@@ -1835,8 +1848,9 @@ jobs:
         run: |
           $predecessor = (Resolve-Path predecessor\abstraction-x64.msi).Path
           $failing = (Resolve-Path failing\abstraction-x64.msi).Path
-          # This image is bound to the pinned, checksum-verified 0.2.0 MSI.
-          if ($env:PREDECESSOR_VERSION -ne '0.2.0') { throw 'Review the predecessor service image when changing the pinned MSI' }
+          # This image is bound to the pinned, checksum-verified 0.8.1 MSI: its
+          # OpenAbstractionsSupervisor template runs Program Files\OpenAbstractions\tools\openabstractionsw.exe.
+          if ($env:PREDECESSOR_VERSION -ne '0.8.1') { throw 'Review the predecessor service image when changing the pinned MSI' }
           $predecessorImage = 'openabstractionsw.exe'
           $installer = New-Object -ComObject WindowsInstaller.Installer
           $database = $installer.OpenDatabase($predecessor, 0)
@@ -1845,19 +1859,36 @@ jobs:
           "predecessor=$code" >> $env:GITHUB_OUTPUT
           $p = Start-Process msiexec -Wait -PassThru -ArgumentList @('/i', $predecessor, '/qn', '/norestart', 'ALLUSERS=1', 'MSIINSTALLPERUSER=', '/l*v', 'machine-predecessor-install.log')
           if ($p.ExitCode -ne 0) { throw "machine predecessor install exited $($p.ExitCode)" }
+          # 0.8.1 registers its template SERVICE_DEMAND_START. A sign-in creates the
+          # session's instance and starts nothing, so the fixture only signs on.
           $statePath = "$env:RUNNER_TEMP/oa-predecessor-session.json"
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File session-fixture/test_service_session.ps1 -Mode Verify -StatePath $statePath -ExpectedImage $predecessorImage
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File session-fixture/test_service_session.ps1 -Mode SignOn -StatePath $statePath
           if ($LASTEXITCODE -ne 0) { throw "Predecessor session fixture exited $LASTEXITCODE" }
           $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+          $predecessorPath = Join-Path (Join-Path $env:ProgramFiles 'OpenAbstractions\tools') $predecessorImage
           function Get-SessionInstances {
             @(Get-CimInstance Win32_Service -Filter "Name LIKE 'OpenAbstractionsSupervisor_%'" | Where-Object {
               $_.State -eq 'Running' -and $_.ProcessId -ne 0 -and
               @(Get-CimInstance Win32_Process -Filter "ProcessId=$($_.ProcessId)" | Where-Object SessionId -eq $state.Session).Count
             })
           }
+          function Get-Template {
+            $text = (& sc.exe qc OpenAbstractionsSupervisor 5000 | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) { throw "sc qc OpenAbstractionsSupervisor exited $LASTEXITCODE" }
+            $text
+          }
+          $template = Get-Template
+          if ($template -notmatch 'START_TYPE\s*:\s*3\s+DEMAND_START') { throw "the 0.8.1 template is not demand-start: $template" }
+          $deadline = (Get-Date).AddSeconds(30)
+          do {
+            $stopped = @(Get-CimInstance Win32_Service -Filter "Name LIKE 'OpenAbstractionsSupervisor_%'" | Where-Object State -eq 'Stopped' | ForEach-Object Name)
+            if ($stopped.Count) { break }
+            Start-Sleep -Milliseconds 500
+          } while ((Get-Date) -lt $deadline)
+          if (-not $stopped.Count) { throw 'the sign-in created no stopped instance of the 0.8.1 template' }
           $before = @(Get-SessionInstances)
-          if ($before.Count -ne 1) { throw "expected one running instance in the second session $($state.Session) before the failing upgrade; observed $($before.Count)" }
-          "instance before the failing upgrade: $($before[0].Name) pid $($before[0].ProcessId) in session $($state.Session)"
+          if ($before.Count -ne 0) { throw "expected no running instance in the second session $($state.Session) before the failing upgrade; observed $($before.Count)" }
+          "stopped instances before the failing upgrade: $($stopped -join ', '); none running in session $($state.Session)"
           $p = Start-Process msiexec -Wait -PassThru -ArgumentList @('/i', $failing, '/qn', '/norestart', 'ALLUSERS=1', 'MSIINSTALLPERUSER=', '/l*v', 'machine-failed-upgrade.log')
           if ($p.ExitCode -ne 1603) { throw "the forced machine upgrade failure exited $($p.ExitCode); it must end with 1603" }
           $log = Get-Content -LiteralPath machine-failed-upgrade.log -Raw -Encoding Unicode
@@ -1869,22 +1900,27 @@ jobs:
           if ($log.IndexOf('RestartPreviousSupervisor', $failure.Index) -lt 0) { throw 'rollback did not run the machine activation' }
           Select-String -LiteralPath machine-failed-upgrade.log -Encoding Unicode -Pattern 'RESTART MANAGER' | ForEach-Object Line
           if ($installer.ProductState($code) -ne 5) { throw 'rollback did not leave the machine predecessor installed' }
-          & sc.exe qc OpenAbstractionsSupervisor | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "rollback did not restore the predecessor service template: sc qc exited $LASTEXITCODE" }
-          if (-not (Test-Path -LiteralPath (Join-Path (Join-Path $env:ProgramFiles 'OpenAbstractions\tools') $predecessorImage))) { throw 'rollback did not restore the predecessor programs' }
+          $restored = Get-Template
+          if ($restored -cne $template) { throw "rollback changed the predecessor service template: $restored" }
+          if (-not (Test-Path -LiteralPath $predecessorPath)) { throw 'rollback did not restore the predecessor programs' }
           $record = Join-Path $env:ProgramData 'abstraction\upgrade-v1\exclusion.json'
           if (Test-Path -LiteralPath $record) { throw "the machine upgrade exclusion survived rollback: $record" }
+          # The rollback's service start --machine starts each stopped instance of the
+          # restored template after it proves the 0.8.1 programs against
+          # serve/upgrade_predecessors.json.
           $deadline = (Get-Date).AddSeconds(60)
           do {
-            $after = @(Get-SessionInstances | Where-Object Name -eq $before[0].Name)
+            $after = @(Get-SessionInstances)
             if ($after.Count -eq 1) { break }
             Start-Sleep -Milliseconds 500
           } while ((Get-Date) -lt $deadline)
-          if ($after.Count -ne 1) { throw "the predecessor instance $($before[0].Name) in session $($state.Session) is not running after rollback" }
-          $restarted = [int]$after[0].ProcessId -ne [int]$before[0].ProcessId
-          "instance after rollback: $($after[0].Name) pid $($after[0].ProcessId) ($(if ($restarted) { 'restarted' } else { 'the same process: Restart Manager did not stop it' }))"
-          "machine-instance-restarted=$restarted" >> $env:GITHUB_STEP_SUMMARY
-          'ok    a failed machine upgrade left the predecessor installed, registered, with no exclusion and its session instance running'
+          if ($after.Count -ne 1) { throw "expected one running instance in the second session $($state.Session) after rollback; observed $($after.Count)" }
+          if ($after[0].Name -notin $stopped) { throw "the running instance $($after[0].Name) is not a predecessor instance that was stopped before the upgrade" }
+          $image = (Get-CimInstance Win32_Process -Filter "ProcessId=$($after[0].ProcessId)").ExecutablePath
+          if ($image -ne $predecessorPath) { throw "the instance after rollback runs $image" }
+          "instance after rollback: $($after[0].Name) pid $($after[0].ProcessId) in session $($state.Session), started by the rollback"
+          "machine-rollback-started=$($after[0].Name)" >> $env:GITHUB_STEP_SUMMARY
+          'ok    a failed machine upgrade left the predecessor installed, its template unchanged, no exclusion, and its stopped session instance started from the proved programs'
           exit 0
 
       - name: remove the predecessor test session
@@ -1923,8 +1959,10 @@ jobs:
             throw 'the package ran a stop action; it stops nothing'
           }
           if ($log -notmatch 'EndMachineUpgradeExclusion') { throw 'the machine exclusion release was not scheduled' }
-          # The removal follows the commit, and the predecessor's own uninstall
-          # deletes the shared service name, so registration must come after it.
+          # The removal follows the commit, and registration follows the removal.
+          # 0.8.1's nested uninstall keeps the shared service name (its
+          # UnregisterSupervisor skips under UPGRADINGPRODUCTCODE); 0.1.5 and 0.1.6
+          # delete it. RegisterSupervisorAfterRemoval rewrites it to this image.
           $finalize = [regex]::Match($log, 'Action start [^\r\n]*: InstallFinalize\.')
           if (-not $finalize.Success -or $removal.Index -lt $finalize.Index) { throw 'the machine upgrade removed the predecessor before its own commit' }
           if ($log.Substring($removal.Index) -notmatch "Action ended [^\r\n]*: RegisterSupervisorAfterRemoval\. Return value 1\.") { throw 'the machine supervisor was not registered after the predecessor removal' }

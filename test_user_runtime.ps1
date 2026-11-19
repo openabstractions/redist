@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet('ValidateOnly','Verify','User','FailingCandidate','CheckLogs','LocalAccount')][string]$Mode = 'ValidateOnly',
+    [ValidateSet('ValidateOnly','Verify','User','FailingCandidate','CheckLogs','LocalAccount','Bounds')][string]$Mode = 'ValidateOnly',
     [switch]$Help,
     [string]$MsiPath,
     [string]$ExpectedSid,
@@ -38,6 +38,7 @@ Per-user Windows installer qualification.
 Modes
   ValidateOnly      parse the fixture and change nothing (default)
   CheckLogs         check collected MSI logs: -UpgradeLogs a|b -RemovalLogs c|d
+  Bounds            print each Verify step's bound in whole minutes, as fresh=N and upgrade=N lines
   FailingCandidate  write a copy of -MsiPath that fails after its files: -Output PATH [-NewProductCode]
                     -AppFailureBinary OpenCodeInstallerHost injects a deferred missing DLL entry
                     into an app MSI for the disposable bundle failure regression.
@@ -84,7 +85,7 @@ $localAccountChild = $Mode -eq 'User' -and $env:OA_FIXTURE_LOCAL_ACCOUNT -and
 # Invoke-Bounded default that Get-UserFixtureSeconds budgets for an install.
 $msiSeconds = 300
 $msiExtraSeconds = $msiSeconds - 90
-if ($Mode -notin @('CheckLogs','LocalAccount') -and -not $localAccountChild -and ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted')) {
+if ($Mode -notin @('CheckLogs','LocalAccount','Bounds') -and -not $localAccountChild -and ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted')) {
     throw 'This mutating fixture requires a disposable GitHub-hosted runner.'
 }
 function Get-ProfileFolder([Environment+SpecialFolder]$Folder, [scriptblock]$Resolve = {
@@ -736,21 +737,24 @@ function Assert-RemovedRegistration {
 # 0.1.7 run the windowless jobdw `start --runtime`; from 0.1.8 the shortcut runs
 # the windowless host `openabstractionsw serve host`, which does not exit, so
 # the fixture activates it with the idempotent `start`. Published 0.4.0 and
-# later use `serve supervisor` for that same installed image. The rule reads the
-# version it was given, so moving the qualification's predecessor forward
-# changes nothing here.
+# later use `serve supervisor` for that same installed image. Published 0.8.0
+# and later install no Startup shortcut: Applications-driven login
+# reconciliation owns sign-in activation, and their `start` launches the
+# windowless image beside it as `serve supervisor`. Shortcut says whether the
+# version authored one. The rule reads the version it was given, so moving the
+# qualification's predecessor forward changes nothing here.
 function Get-PredecessorActivation([string]$Version) {
     if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "A predecessor version is required to select its activation arguments: '$Version'" }
     if ([version]$Version -le [version]'0.1.5') {
-        return [pscustomobject]@{ Images = @('jobd.exe','jobdw.exe'); Arguments = 'start'; Start = 'start'; Supervisor = @('jobd','jobdw'); Initializer = 'jobd.exe' }
+        return [pscustomobject]@{ Images = @('jobd.exe','jobdw.exe'); Arguments = 'start'; Start = 'start'; Supervisor = @('jobd','jobdw'); Initializer = 'jobd.exe'; Shortcut = $true }
     }
     if ([version]$Version -le [version]'0.1.7') {
-        return [pscustomobject]@{ Images = @('jobdw.exe'); Arguments = 'start --runtime'; Start = 'start --runtime'; Supervisor = @('jobdw'); Initializer = 'jobd.exe' }
+        return [pscustomobject]@{ Images = @('jobdw.exe'); Arguments = 'start --runtime'; Start = 'start --runtime'; Supervisor = @('jobdw'); Initializer = 'jobd.exe'; Shortcut = $true }
     }
     if ([version]$Version -ge [version]'0.4.0') {
-        return [pscustomobject]@{ Images = @('openabstractionsw.exe'); Arguments = 'serve supervisor'; Start = 'start'; Supervisor = @('openabstractionsw'); Initializer = '' }
+        return [pscustomobject]@{ Images = @('openabstractionsw.exe'); Arguments = 'serve supervisor'; Start = 'start'; Supervisor = @('openabstractionsw'); Initializer = ''; Shortcut = [version]$Version -lt [version]'0.8.0' }
     }
-    return [pscustomobject]@{ Images = @('openabstractionsw.exe'); Arguments = 'serve host'; Start = 'start'; Supervisor = @('openabstractionsw'); Initializer = '' }
+    return [pscustomobject]@{ Images = @('openabstractionsw.exe'); Arguments = 'serve host'; Start = 'start'; Supervisor = @('openabstractionsw'); Initializer = ''; Shortcut = $true }
 }
 function Initialize-PredecessorStore([string]$Tools, [string]$Version) {
     $initializer = (Get-PredecessorActivation $Version).Initializer
@@ -761,6 +765,13 @@ function Initialize-PredecessorStore([string]$Tools, [string]$Version) {
 }
 function Start-PredecessorSupervisor([string]$Tools, [string]$Version) {
     $expected = Get-PredecessorActivation $Version
+    if (-not $expected.Shortcut) {
+        # The installed windowless image's own `start`, as the version's login
+        # reconciliation and SDK activation run it.
+        Push-Location $Tools
+        try { Invoke-Bounded (Join-Path $Tools $expected.Images[-1]) @($expected.Start) 30 } finally { Pop-Location }
+        return
+    }
     $shell = New-Object -ComObject WScript.Shell
     $shortcut = $shell.CreateShortcut((Join-Path (Get-ProfileFolder Startup) 'Abstraction supervisor.lnk'))
     try {
@@ -1037,7 +1048,8 @@ function New-FailingCandidate([string]$Source, [string]$Target, [switch]$NewProd
 # package stops nothing: Restart Manager ends the predecessor at InstallValidate,
 # and the rollback activation `service start --related` releases the exclusion
 # and runs the predecessor's own activation from its recorded folder, so its
-# supervisor is running again before msiexec returns.
+# supervisor is running again before msiexec returns. When this account cannot
+# verify the installer, the predecessor starts at the next sign-in.
 function Assert-RolledBackUpgrade([string]$LogText, [string]$PredecessorTools, [string]$Sid, [DateTime]$FailedAt,
                                   [string]$PredecessorCode, [string]$PredecessorVersion, [string]$Sentinel,
                                   [string]$Value, [int]$Seconds = 30) {
@@ -1058,8 +1070,16 @@ function Assert-RolledBackUpgrade([string]$LogText, [string]$PredecessorTools, [
     $activation = Get-PredecessorActivation $PredecessorVersion
     $images = @($activation.Images | ForEach-Object { Join-Path $PredecessorTools $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
     if (-not $images.Count) { throw 'Rollback did not leave the predecessor supervisor in its folder' }
-    if (-not (Test-Path -LiteralPath (Join-Path (Get-ProfileFolder Startup) 'Abstraction supervisor.lnk') -PathType Leaf)) {
+    if ($activation.Shortcut -and -not (Test-Path -LiteralPath (Join-Path (Get-ProfileFolder Startup) 'Abstraction supervisor.lnk') -PathType Leaf)) {
         throw 'Rollback did not leave the Startup activation that restarts the predecessor at sign-in'
+    }
+    # A standard user cannot open the elevated Windows Installer service, so the
+    # rollback releases the exclusion, starts nothing and says so. The next
+    # sign-in runs the version's sign-in activation; run it here as that sign-in would.
+    $actions = Join-Path (Get-ProfileFolder LocalApplicationData) 'openabstractions\upgrade-v1\installer-actions.txt'
+    if ((Test-Path -LiteralPath $actions -PathType Leaf) -and
+        ([IO.File]::ReadAllText($actions)).Contains('this account cannot verify the installer occurrence. No upgrade exclusion remains')) {
+        Start-PredecessorSupervisor $PredecessorTools $PredecessorVersion
     }
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
     do {
@@ -1888,6 +1908,13 @@ function Get-UserFixtureSeconds([bool]$HasPredecessor, [bool]$HasOrdinary, [int]
     if ($Soak) { $seconds += $Soak + 185 }
     return $seconds
 }
+# A Verify step's bound: the account child's bound, and one more MSI bound for
+# the parent's own work around it (the account, package copies, the
+# forced-failure package, diagnostics and account cleanup). The workflow reads
+# it from Bounds, so a step never ends before the fixture reports its failure.
+function Get-UserVerifyMinutes([bool]$HasPredecessor) {
+    return [int][Math]::Ceiling(((Get-UserFixtureSeconds $HasPredecessor $false) + $msiExtraSeconds + $msiSeconds) / 60)
+}
 function Assert-OrdinaryNativeClosure([string]$RequestPath) {
     if (-not $RequestPath) { return }
     $native = Get-Content -LiteralPath $RequestPath -Raw | ConvertFrom-Json
@@ -2021,6 +2048,11 @@ function Assert-UnelevatedToken([scriptblock]$IsAdministrator = {
     (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }) {
     if (& $IsAdministrator) { throw 'The local-account fixture refuses an elevated token; run it from an unelevated shell' }
+}
+if ($Mode -eq 'Bounds') {
+    "fresh=$(Get-UserVerifyMinutes $false)"
+    "upgrade=$(Get-UserVerifyMinutes $true)"
+    exit 0
 }
 # The logs a hosted run collected, checked again outside the account that wrote
 # them: every per-user upgrade log proves the exclusion order and a resolved
@@ -2334,6 +2366,12 @@ if ($Mode -eq 'User') {
         }
     } catch { $failure = $_ } finally {
         foreach ($process in $previousProcesses) { $process.Dispose() }
+        # The per-user custom actions name their failures here, and the cleanup
+        # removal below deletes it with the product. The parent keeps *.txt.
+        $userActions = Join-Path (Get-ProfileFolder LocalApplicationData) 'openabstractions\upgrade-v1\installer-actions.txt'
+        if ($failure -and (Test-Path -LiteralPath $userActions -PathType Leaf)) {
+            try { Copy-Item -LiteralPath $userActions -Destination 'user-installer-actions.txt' } catch { Write-Warning "Could not keep the per-user installer actions: $_" }
+        }
         Write-NativeFixtureClosure (Get-Location).Path
         try { Assert-NativeFixtureMutationSafe (Get-Location).Path;Assert-OrdinaryNativeClosure $NativeCoreRequest }
         catch {
