@@ -1400,7 +1400,6 @@ jobs:
           -InstallerPath "$env:RUNNER_TEMP/simplysign.msi"
           -SessionPath "$env:RUNNER_TEMP/signing-session.json"
       - name: sign MSI containers after payload verification
-        env:
         run: |
           python3 windows/windows_signing.py sign-msi --policy windows/certum_simplysign.json --signtool "$SIGNTOOL" --root signed --receipt signed/signatures.json --native-roster pypi.tsv
       - name: checksum final signed core packages
