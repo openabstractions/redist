@@ -267,16 +267,16 @@ def release_by_tag(repo, version):
     raise ValueError('release listing exceeded 100 pages')
 
 
-def pages(path, key, fetch=api):
+def pages(path, key, fetch=api, size=100):
     result = []
     for page in range(1, 101):
-        data = fetch(f'{path}{"&" if "?" in path else "?"}per_page=100&page={page}')
+        data = fetch(f'{path}{"&" if "?" in path else "?"}per_page={size}&page={page}')
         entries = data if key is None else data[key]
         if key is None and (not isinstance(entries, list) or len(entries) > 100
                             or any(not isinstance(row, dict) for row in entries)):
             raise ValueError('API list page is malformed')
         result.extend(entries)
-        if len(entries) < 100:
+        if len(entries) < size:
             return result
     raise ValueError('API pagination exceeded 100 pages')
 
@@ -512,7 +512,8 @@ def inspect(repo, run_id, fetch=api):
     run = fetch(root)
     # Failed-job retries retain earlier successful builders. Select the newest
     # attempt of EACH job, including a new failure/skip over an older success.
-    jobs = pages(root + '/jobs?filter=all', 'jobs', fetch)
+    # GitHub answers 100-job pages of a many-attempt run with HTTP 502.
+    jobs = pages(root + '/jobs?filter=all', 'jobs', fetch, size=30)
     newest = {}
     for job in jobs:
         newest[job['name']] = max(newest.get(job['name'], 0), job.get('run_attempt', 1))

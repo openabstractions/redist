@@ -35,7 +35,10 @@ Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 PANEL_MODULE = 'github.com/openabstractions/abstractions/monitor'
 PANEL_CATALOGUE = 'internal/setup/adopter_assets.json'
-PANEL_INSTALLER_RESOURCE = 'internal/panelres/rsrc_windows_amd64.syso'
+# Each Windows Panel architecture links its own resource object; both carry the history.
+PANEL_INSTALLER_RESOURCES = {arch: 'internal/panelres/rsrc_windows_'+arch+'.syso' for arch in ('amd64', 'arm64')}
+# cvtres machine and its resource-data relocation (ADDR32NB) for each architecture.
+PANEL_RESOURCE_MACHINES = {0x8664: 3, 0xAA64: 2}
 RUNTIME_MODULE = 'github.com/openabstractions/abstractions/serve'
 
 
@@ -267,8 +270,9 @@ def _canonical_panel_resource(raw):
     if len(raw) < 140:
         refuse()
     machine, count, timestamp, symbols, symbol_count, optional, flags = struct.unpack_from('<HHIIIHH', raw)
-    if (machine, count, timestamp, optional, flags) != (0x8664, 3, 0, 0, 0x0100):
+    if machine not in PANEL_RESOURCE_MACHINES or (count, timestamp, optional, flags) != (3, 0, 0, 0x0100):
         refuse()
+    relocation = PANEL_RESOURCE_MACHINES[machine]
     sections = []
     for index, name in enumerate((b'.debug$S', b'.rsrc$01', b'.rsrc$02')):
         offset = 20 + index * 40
@@ -319,7 +323,7 @@ def _canonical_panel_resource(raw):
         refuse()
     for index in range(first[4]):
         address, symbol, kind = struct.unpack_from('<IIH', raw, first[3]+index*10)
-        if address+4 > first[1] or primary.get(symbol) != 3 or kind != 3:
+        if address+4 > first[1] or primary.get(symbol) != 3 or kind != relocation:
             refuse()
     data = bytearray(raw)
     # Only absolute file offsets into the moved suffix are rebased.
@@ -327,6 +331,12 @@ def _canonical_panel_resource(raw):
         struct.pack_into('<I', data, offset, struct.unpack_from('<I', raw, offset)[0]-gap)
     struct.pack_into('<I', data, debug_aux, 0)
     return bytes(data[:140]+data[first[2]:])
+
+
+def _panel_resource_rows(files, resources):
+    """Pin each architecture's generated resource object in the projection's file rows."""
+    paths = {path: arch for arch, path in PANEL_INSTALLER_RESOURCES.items()}
+    return [dict(row, **resources[paths[row['path']]]) if row['path'] in paths else row for row in files]
 
 
 def prepare_panel_source(module_zip, catalogue_path, output, *, module_row, expected_archive,
@@ -353,18 +363,20 @@ def prepare_panel_source(module_zip, catalogue_path, output, *, module_row, expe
         for key in ('GOOS','GOARCH','GOFLAGS','CGO_ENABLED','CC'):
             environment.pop(key,None)
         compiler=output/'icon/gen'
-        resource=output/PANEL_INSTALLER_RESOURCE
-        if not resource.is_file() or not compiler.is_dir():
-            raise ValueError('Panel history requires the original combined resource and source generator')
-        resource.unlink()  # The generator requires a fresh output in this new owned projection.
-        argv=[go,'run',*[str(compiler/name) for name in ('main.go','native.go','agent_release.go')],
-            '-installer-history-json',str(output/'installer-gateway-history.json'),
-            '-agent-release-object',str(resource),'-agent-release-arch','amd64','-installer-history-panel-dir',str(output)]
-        (resource_runner or subprocess.run)(argv,check=True,env=environment)
-        resource.write_bytes(_canonical_panel_resource(resource.read_bytes()))
-        record['installer_resource']={k:observed_file(resource)[k] for k in ('bytes','sha256')}
+        if not compiler.is_dir() or not all((output/path).is_file() for path in PANEL_INSTALLER_RESOURCES.values()):
+            raise ValueError('Panel history requires the original combined resources and source generator')
+        record['installer_resources']={}
+        for arch, path in PANEL_INSTALLER_RESOURCES.items():
+            resource=output/path
+            resource.unlink()  # The generator requires a fresh output in this new owned projection.
+            argv=[go,'run',*[str(compiler/name) for name in ('main.go','native.go','agent_release.go')],
+                '-installer-history-json',str(output/'installer-gateway-history.json'),
+                '-agent-release-object',str(resource),'-agent-release-arch',arch,'-installer-history-panel-dir',str(output)]
+            (resource_runner or subprocess.run)(argv,check=True,env=environment)
+            resource.write_bytes(_canonical_panel_resource(resource.read_bytes()))
+            record['installer_resources'][arch]={k:observed_file(resource)[k] for k in ('bytes','sha256')}
         record['resource_compiler']={k:observed_file(Path(go))[k] for k in ('bytes','sha256')}
-        record['files']=[dict(row,**record['installer_resource']) if row['path']==PANEL_INSTALLER_RESOURCE else row for row in record['files']]
+        record['files']=_panel_resource_rows(record['files'],record['installer_resources'])
     verify_panel_source(output, record, module_zip=module_zip, catalogue_path=catalogue_path,
         module_row=module_row, expected_archive=expected_archive, expected_catalogue=expected_catalogue,
         producer=producer, expected_apps=expected_apps, installer_history=installer_history)
@@ -378,13 +390,16 @@ def verify_panel_source(output, provenance, *, module_zip, catalogue_path, modul
         expected_archive=expected_archive, expected_catalogue=expected_catalogue,
         producer=producer, expected_apps=expected_apps, installer_history=installer_history)
     if installer_history is not None:
-        for key in ('installer_resource','resource_compiler'):
-            pin=provenance.get(key)
+        resources=provenance.get('installer_resources')
+        if not isinstance(resources,dict) or set(resources) != set(PANEL_INSTALLER_RESOURCES):
+            raise ValueError('Panel installer resource provenance is incomplete')
+        for pin in (*resources.values(),provenance.get('resource_compiler')):
             if (not isinstance(pin,dict) or set(pin) != {'bytes','sha256'} or type(pin['bytes']) is not int
                     or pin['bytes'] <= 0 or not re.fullmatch('[0-9a-f]{64}',str(pin['sha256']))):
                 raise ValueError('Panel installer resource provenance is incomplete')
-            expected[key]=dict(pin)
-        expected['files']=[dict(row,**expected['installer_resource']) if row['path']==PANEL_INSTALLER_RESOURCE else row for row in expected['files']]
+        expected['installer_resources']={arch:dict(pin) for arch,pin in resources.items()}
+        expected['resource_compiler']=dict(provenance['resource_compiler'])
+        expected['files']=_panel_resource_rows(expected['files'],expected['installer_resources'])
     if provenance != expected:raise ValueError('Panel generated source provenance differs')
     output = Path(output)
     if output.is_symlink() or output.is_junction() or not output.is_dir():
@@ -550,7 +565,7 @@ def _observe_windows_builds(tools: Path, output: Path, provenance: Path,
     panel_rows = [row for row in rows if row[1].rsplit('@',1)[0] == PANEL_MODULE
                   and row[0] == 'Abstraction Panel.exe']
     if panel_rows and (panel_source is None or any(row[2] != '.' for row in panel_rows)):
-        raise ValueError('Windows amd64 Panel requires its authenticated module source')
+        raise ValueError('Windows Panel requires its authenticated module source')
     output = output.resolve()
     owned = output / '.observed-windows-build'
     if any(p.exists() or p.is_symlink() for p in (output / 'a', output / 'b', owned)):
@@ -609,6 +624,7 @@ def _observe_windows_builds(tools: Path, output: Path, provenance: Path,
         require_program_package(raw, module, version, package)
     programs = []
     observation['programs'] = programs
+    panel_projections = {}
     for pass_name in ('a', 'b'):
         for arch in ('amd64', 'arm64'):
             selected = dict(env, GOARCH=arch)
@@ -622,25 +638,30 @@ def _observe_windows_builds(tools: Path, output: Path, provenance: Path,
                     flags += ' -X main.shippedProviderImages=' + records[arch]
                 destination = output / pass_name / arch / name
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                projected = module == PANEL_MODULE and arch == 'amd64' and name == 'Abstraction Panel.exe'
+                projected = module == PANEL_MODULE and name == 'Abstraction Panel.exe'
                 projection = None
                 if projected:
                     source = owned / (pass_name + '-panel-source')
-                    source.parent.mkdir(parents=True,exist_ok=True)
-                    arguments = dict(panel_source)
-                    module_zip, catalogue_path = arguments.pop('module_zip'), arguments.pop('catalogue_path')
-                    if arguments['module_row'] != expected[module] or arguments['producer'] != producer:
-                        raise ValueError('Panel source selection differs from prepared producer')
-                    archive_row = graph_files['proxy/'+escape_module(module) + '/@v/' + version + '.zip']
-                    if arguments['expected_archive'] != {key:archive_row[key] for key in ('bytes','sha256')}:
-                        raise ValueError('Panel original module archive differs from prepared graph')
-                    projection = prepare_panel_source(module_zip,catalogue_path,source,**arguments,resource_environment=dict(selected,GOROOT=info['GOROOT']))
-                    # The frozen module remains exact; only this build-owned pair
-                    # supplies release sums missing from its historical go.sum.
                     modfile = owned / (pass_name + '-panel.mod')
                     sumfile = modfile.with_suffix('.sum')
-                    modfile.write_bytes((source/'go.mod').read_bytes())
-                    sumfile.write_bytes(_panel_build_sums(graph))
+                    arguments = dict(panel_source)
+                    module_zip, catalogue_path = arguments.pop('module_zip'), arguments.pop('catalogue_path')
+                    if pass_name not in panel_projections:
+                        # One projection per pass holds every architecture's history resource.
+                        source.parent.mkdir(parents=True,exist_ok=True)
+                        if arguments['module_row'] != expected[module] or arguments['producer'] != producer:
+                            raise ValueError('Panel source selection differs from prepared producer')
+                        archive_row = graph_files['proxy/'+escape_module(module) + '/@v/' + version + '.zip']
+                        if arguments['expected_archive'] != {key:archive_row[key] for key in ('bytes','sha256')}:
+                            raise ValueError('Panel original module archive differs from prepared graph')
+                        panel_projections[pass_name] = prepare_panel_source(module_zip,catalogue_path,source,**arguments,
+                            resource_environment=dict(selected,GOROOT=info['GOROOT']))
+                        # The frozen module remains exact; only this build-owned pair
+                        # supplies release sums missing from its historical go.sum.
+                        modfile.write_bytes((source/'go.mod').read_bytes())
+                        sumfile.write_bytes(_panel_build_sums(graph))
+                    projection = panel_projections[pass_name]
+                    verify_panel_source(source,projection,module_zip=module_zip,catalogue_path=catalogue_path,**arguments)
                     build_inputs = {'modfile': observed_file(modfile), 'sumfile': observed_file(sumfile)}
                     link = command([go,'-C',str(source),'build','-mod=readonly','-modfile',str(modfile),
                                     '-ldflags',flags,'-o',str(destination),'.'],selected)
@@ -874,7 +895,7 @@ def admit_observed_windows_builds(original_bytes: bytes, observed_bytes: bytes, 
     for index, (program, (pass_name, arch, row)) in enumerate(zip(build['programs'], wanted)):
         name, module_version, package, feature, subsystem = row
         module, version = module_version.rsplit('@', 1)
-        projected = module == PANEL_MODULE and arch == 'amd64' and name == 'Abstraction Panel.exe'
+        projected = module == PANEL_MODULE and name == 'Abstraction Panel.exe'
         if projected and (expected_panel_source is None or program.get('panel_source') != expected_panel_source):
             fail('missing or different generated Panel source')
         if (set(program) != {'pass', 'arch', 'name', 'module', 'package', 'feature', 'subsystem', 'link', 'metadata', 'artifact', 'consumed'} | ({'panel_source','panel_build_inputs'} if projected else set()) or
